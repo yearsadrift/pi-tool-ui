@@ -836,3 +836,86 @@ test("shows streaming argument progress, multi-line shell formatting, and Pi 1.7
 	multiSummary.updateResult(result("failed\n\nCommand exited with code 2", { isError: true }));
 	assert.deepEqual(plain(multiSummary.render(90)), ["● bash      git status (+1 行)  · exit 2", "└─ Command exited with code 2 · failed"]);
 });
+
+test("highlights single-line shell commands, shows edit firstChangedLine + wide split diff, and styles generic MCP tools", async () => {
+	// Shell single-line syntax highlighting: command (text), flags (muted), operators (accent), strings (syntaxVariable), vars (syntaxFunction)
+	const shellRow = toolRow("bash", { command: 'git diff --stat | rg "needle" && echo $HOME' });
+	shellRow.updateResult(result("ok", { durationMs: 25 }));
+	const shellRaw = shellRow.render(100)[1];
+	assert.deepEqual(plain([shellRaw]), ['● bash      git diff --stat | rg "needle" && echo $HOME  · 1 行 · 25ms']);
+	assert.ok(shellRaw.includes(theme.fg("text", "git")), "command name should use text color");
+	assert.ok(shellRaw.includes(theme.fg("muted", "--stat")), "flags should use muted color");
+	assert.ok(shellRaw.includes(theme.fg("accent", "|")), "pipe operator should use accent color");
+	assert.ok(shellRaw.includes(theme.fg("accent", "&&")), "logical operator should use accent color");
+	assert.ok(shellRaw.includes(theme.fg("syntaxVariable", '"needle"')), "quoted strings should use syntaxVariable color");
+	assert.ok(shellRaw.includes(theme.fg("syntaxFunction", "$HOME")), "env vars should use syntaxFunction color");
+	assert.ok(tui.visibleWidth(shellRow.render(44)[1]) <= 44, "highlighted shell line must truncate safely on narrow widths");
+
+	// edit collapsed firstChangedLine + responsive expanded split diff (>=100 cols) with narrow fallback (<100 cols)
+	const editArgs = { path: "src/index.ts", edits: [{ oldText: "const interval = 100;", newText: "const interval = 200;" }] };
+	const longOld = "const veryLongIdentifierNameForTestingOverflowStacking = 'before-overflow-tail-marker';";
+	const longNew = "const veryLongIdentifierNameForTestingOverflowStacking = 'after-overflow-tail-marker';";
+	const editOutcome = result("Successfully replaced 2 blocks", {
+		details: {
+			firstChangedLine: 42,
+			diff: [
+				" 41 const keep = true;",
+				"-42 const interval = 100;",
+				"+42 const interval = 200;",
+				"    ...",
+				`-90 ${longOld}`,
+				`+90 ${longNew}`,
+			].join("\n"),
+		},
+		durationMs: 15,
+	});
+	const editRow = toolRow("edit", editArgs);
+	editRow.updateResult(editOutcome);
+	const editCollapsedRaw = editRow.render(100)[1];
+	assert.deepEqual(plain([editCollapsedRaw]), ["● edit      src/index.ts:42  · +2 · −2 · 15ms"]);
+	assert.ok(editCollapsedRaw.includes(theme.fg("accent", ":42")), "edit firstChangedLine should use accent color");
+
+	editRow.setExpanded(true);
+	// Narrow width (< 100) falls back pixel-for-pixel to Pi's native unified diff
+	const editNative = toolRow("edit", editArgs, { definition: native("edit") });
+	editNative.updateResult(editOutcome);
+	editNative.setExpanded(true);
+	assert.deepEqual(editRow.render(92), editNative.render(92), "edit expanded below 100 cols must match native Pi unified diff");
+
+	// Wide width (>= 100) renders side-by-side split diff with word-level emphasis and non-clipping overflow fallback
+	const wideLines = editRow.render(116);
+	const widePlain = wideLines.map((line) => tui.stripTerminalSequences(line));
+	assert.ok(wideLines.every((line) => tui.visibleWidth(line) <= 116), "every split diff row must fit within width");
+	assert.ok(widePlain.some((line) => line.includes("edit src/index.ts:42") && line.includes("+2") && line.includes("−2")), widePlain.join("\n"));
+	assert.ok(widePlain.some((line) => line.includes("const interval = 100;") && line.includes("│") && line.includes("const interval = 200;")), widePlain.join("\n"));
+	assert.ok(wideLines.join("\n").includes(theme.inverse("100")) && wideLines.join("\n").includes(theme.inverse("200")), "paired line should emphasize changed word");
+	assert.ok(widePlain.join("\n").includes("before-overflow-tail-marker") && widePlain.join("\n").includes("after-overflow-tail-marker"), "overflowing lines must stack full-width instead of clipping");
+
+	// Generic no-renderer MCP tool uses transparent compact dot row; custom-rendered MCP tool still passes through by reference
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [
+		{ name: "mcp__github__list_issues", sourceInfo: { source: "mcp:github" } },
+		{ name: "mcp__custom__widget", sourceInfo: { source: "mcp:custom" } },
+	];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	assert.deepEqual(loaded.errors, []);
+	const [renderer] = loaded.extensions[0].toolRenderers;
+
+	const mcpRow = toolRow("mcp__github__list_issues", { repo: "pi-tool-ui", state: "open" }, {
+		definition: renderer("mcp__github__list_issues", () => ({ name: "mcp__github__list_issues" })),
+	});
+	mcpRow.updateResult(result("Issue #1\nIssue #2", { durationMs: 310 }));
+	const mcpCollapsed = mcpRow.render(100);
+	assert.deepEqual(plain(mcpCollapsed), ['● github:list_issues  repo="pi-tool-ui" +1  · 2 行 · 310ms']);
+	assert.ok(!mcpCollapsed.join("\n").includes(theme.getBgAnsi("toolSuccessBg")), "generic MCP row should stay transparent when collapsed");
+	mcpRow.setExpanded(true);
+	assert.match(plain(mcpRow.render(100)).join("\n"), /Issue #1[\s\S]*Issue #2/);
+
+	const customMcpBase = {
+		name: "mcp__custom__widget",
+		renderCall: () => new tui.Text("CUSTOM MCP", 0, 0),
+		renderResult: () => new tui.Text("CUSTOM OUT", 0, 0),
+	};
+	assert.equal(renderer("mcp__custom__widget", () => customMcpBase), customMcpBase, "custom-rendered MCP tool must pass through by reference");
+});

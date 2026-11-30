@@ -23,6 +23,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { renderSplitDiffLines, splitDiffMinWidth } from "./split-diff.ts";
 
 const searchTools = new Set(["grep", "find", "ffgrep", "fffind"]);
 const webTools = new Set(["web_search", "fetch_content", "get_search_content", "source_check"]);
@@ -70,6 +71,7 @@ interface RowState {
 
 interface ResultDetails {
 	diff?: string;
+	firstChangedLine?: number;
 	truncation?: {
 		truncated?: boolean;
 		content?: string;
@@ -169,6 +171,42 @@ class ToggleSlot implements Component {
 	render(width: number): string[] {
 		if (this.hidden) return [];
 		return this.inner.render(width);
+	}
+}
+
+class SplitDiffExpandedComponent implements Component {
+	constructor(
+		private diff: string,
+		private header: string,
+		private padding: number,
+		private theme: Theme,
+		private fallbackCall: Component | undefined,
+		private fallbackResult: Component,
+	) {}
+
+	invalidate(): void {
+		this.fallbackCall?.invalidate();
+		this.fallbackResult.invalidate();
+	}
+
+	handleMouse(event: MouseEvent): MouseEventResult | undefined {
+		return this.fallbackResult.handleMouse?.(event) ?? this.fallbackCall?.handleMouse?.(event);
+	}
+
+	render(width: number): string[] {
+		if (width < splitDiffMinWidth) {
+			const lines: string[] = [];
+			if (this.fallbackCall) lines.push(...this.fallbackCall.render(width));
+			lines.push(...this.fallbackResult.render(width));
+			return lines;
+		}
+		return renderSplitDiffLines({
+			diff: this.diff,
+			width,
+			padding: this.padding,
+			theme: this.theme,
+			header: this.header,
+		});
 	}
 }
 
@@ -324,8 +362,168 @@ function countTextLines(text: string): number {
 	return text.length === 0 ? 0 : text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n").length;
 }
 
+const mcpToolPattern = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
+const maxGenericToolNameWidth = 18;
+
 function displayToolName(name: string): string {
-	return collapsedDisplayNames[name] ?? name;
+	const alias = collapsedDisplayNames[name];
+	if (alias) return alias;
+	const mcpMatch = name.match(mcpToolPattern);
+	const formatted = mcpMatch ? `${mcpMatch[1]}:${mcpMatch[2]}` : name;
+	return visibleWidth(formatted) > maxGenericToolNameWidth
+		? truncateToWidth(formatted, maxGenericToolNameWidth, "…")
+		: formatted;
+}
+
+function highlightShellCommand(command: string, theme: Theme): string {
+	let out = "";
+	let i = 0;
+	let expectCommand = true;
+	const len = command.length;
+
+	while (i < len) {
+		const ch = command[i]!;
+		if (/\s/.test(ch)) {
+			let j = i + 1;
+			while (j < len && /\s/.test(command[j]!)) j++;
+			out += command.slice(i, j);
+			i = j;
+			continue;
+		}
+		if (ch === "#") {
+			out += theme.fg("dim", command.slice(i));
+			break;
+		}
+		const two = command.slice(i, i + 2);
+		const four = command.slice(i, i + 4);
+		if (four === "2>&1" || four === "1>&2") {
+			out += theme.fg("accent", four);
+			i += 4;
+			continue;
+		}
+		if (two === "&&" || two === "||") {
+			out += theme.fg("accent", two);
+			expectCommand = true;
+			i += 2;
+			continue;
+		}
+		if (two === ">>" || two === "<<" || two === "2>" || two === "1>") {
+			out += theme.fg("accent", two);
+			i += 2;
+			continue;
+		}
+		if (ch === "|" || ch === ";" || ch === "&" || ch === "(" || ch === ")") {
+			out += theme.fg("accent", ch);
+			if (ch !== ")") expectCommand = true;
+			i++;
+			continue;
+		}
+		if (ch === ">" || ch === "<") {
+			out += theme.fg("accent", ch);
+			i++;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			let j = i + 1;
+			while (j < len) {
+				if (ch === '"' && command[j] === "\\" && j + 1 < len) {
+					j += 2;
+					continue;
+				}
+				if (command[j] === ch) {
+					j++;
+					break;
+				}
+				j++;
+			}
+			out += theme.fg("syntaxVariable", command.slice(i, j));
+			expectCommand = false;
+			i = j;
+			continue;
+		}
+		if (ch === "$") {
+			let j = i + 1;
+			if (command[j] === "{") {
+				const close = command.indexOf("}", j + 1);
+				j = close >= 0 ? close + 1 : len;
+			} else if (j < len && /[?*@#0-9]/.test(command[j]!)) {
+				j++;
+			} else {
+				while (j < len && /[A-Za-z0-9_]/.test(command[j]!)) j++;
+			}
+			out += theme.fg("syntaxFunction", command.slice(i, j));
+			expectCommand = false;
+			i = j;
+			continue;
+		}
+
+		let j = i;
+		while (j < len && !/[\s|;&<>()'"#]/.test(command[j]!)) j++;
+		if (j === i) {
+			out += command[i]!;
+			i++;
+			continue;
+		}
+		const word = command.slice(i, j);
+		if (expectCommand) {
+			const envMatch = word.match(/^([A-Za-z_][A-Za-z0-9_]*)(=)(.*)$/);
+			if (envMatch) {
+				out += theme.fg("syntaxFunction", envMatch[1]!) + theme.fg("dim", "=") + theme.fg("syntaxVariable", envMatch[3]!);
+			} else {
+				out += theme.fg("text", word);
+				expectCommand = false;
+			}
+		} else if (/^-{1,2}[A-Za-z0-9]/.test(word)) {
+			out += theme.fg("muted", word);
+		} else {
+			out += theme.fg("toolOutput", word);
+		}
+		i = j;
+	}
+	return out;
+}
+
+const genericArgPriorityKeys = ["query", "url", "file_path", "path", "command", "title", "name", "repo", "id", "pattern", "text", "prompt"];
+
+function renderGenericSubject(args: Record<string, unknown> | undefined, cwd: string, maxWidth: number, theme: Theme): string {
+	if (!args || typeof args !== "object") return "";
+	const entries = Object.entries(args).filter(([, value]) => value !== undefined && value !== null && value !== "");
+	if (entries.length === 0) return "";
+	const preferred = genericArgPriorityKeys.map((key) => entries.find(([k]) => k === key)).find(Boolean) ?? entries[0]!;
+	const [key, value] = preferred;
+	const extra = entries.length > 1 ? ` +${entries.length - 1}` : "";
+	const extraWidth = visibleWidth(extra);
+	const keepExtra = extraWidth > 0 && maxWidth > extraWidth + 8;
+	const budget = keepExtra ? maxWidth - extraWidth : maxWidth;
+
+	let rendered: string;
+	if (typeof value === "string") {
+		const cleaned = oneLine(value);
+		if (!cleaned) return "";
+		if (key === "url" || /^https?:\/\//i.test(cleaned)) {
+			rendered = styleUrl(shortenUrl(cleaned), budget, theme, buildWebLink(cleaned));
+		} else if (key === "path" || key === "file_path") {
+			rendered = stylePath(shortenPath(cleaned, cwd), "", budget, theme, buildFileLink(cleaned, cwd));
+		} else if (key === "query" || key === "pattern" || key === "title" || key === "prompt") {
+			rendered = theme.fg("syntaxVariable", truncateToWidth(`"${cleaned}"`, budget, "…"));
+		} else {
+			const keyPrefix = `${key}=`;
+			const keyWidth = visibleWidth(keyPrefix);
+			if (budget > keyWidth + 4) {
+				rendered = theme.fg("dim", keyPrefix) + theme.fg("syntaxVariable", truncateToWidth(`"${cleaned}"`, budget - keyWidth, "…"));
+			} else {
+				rendered = theme.fg("syntaxVariable", truncateToWidth(`"${cleaned}"`, budget, "…"));
+			}
+		}
+	} else if (typeof value === "number" || typeof value === "boolean") {
+		const text = `${key}=${String(value)}`;
+		rendered = theme.fg("toolOutput", truncateToWidth(text, budget, "…"));
+	} else {
+		const serialized = oneLine(JSON.stringify(value) ?? String(value));
+		const text = `${key}=${serialized}`;
+		rendered = theme.fg("dim", truncateToWidth(text, budget, "…"));
+	}
+	return keepExtra ? rendered + theme.fg("dim", extra) : rendered;
 }
 
 function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[number] | undefined, cwd: string): string {
@@ -570,8 +768,14 @@ function renderSubject(
 	theme: Theme,
 	codemodeLabel?: string,
 	preferRawCommand = false,
+	editLine?: number,
+	genericFallback = false,
 ): string {
 	if (maxWidth <= 0) return "";
+
+	if (genericFallback) {
+		return renderGenericSubject(args, cwd, maxWidth, theme);
+	}
 
 	if (name === "bash" || name === "powershell") {
 		const parsedCmd = formatShellCommand(args?.command);
@@ -583,7 +787,6 @@ function renderSubject(
 			return theme.fg("error", truncateToWidth("[无效参数]", maxWidth, "…"));
 		}
 		const primary = (useSummary ? summary : rawCmd) || summary || "…";
-		const color: ThemeColor = useSummary ? "text" : "toolOutput";
 		const extraLines = !useSummary && parsedCmd.extraLines > 0 ? ` (+${parsedCmd.extraLines} 行)` : "";
 		const timeout = typeof args?.timeout === "number" ? ` · ${args.timeout}s` : "";
 		let suffix = "";
@@ -594,7 +797,9 @@ function renderSubject(
 			suffix += timeout;
 		}
 		const cmdBudget = suffix ? maxWidth - visibleWidth(suffix) : maxWidth;
-		const styled = theme.fg(color, truncateToWidth(primary, cmdBudget, "…"));
+		const styled = useSummary || primary === "…"
+			? theme.fg(useSummary ? "text" : "toolOutput", truncateToWidth(primary, cmdBudget, "…"))
+			: truncateToWidth(highlightShellCommand(primary, theme), cmdBudget, "…");
 		return suffix ? styled + theme.fg("dim", suffix) : styled;
 	}
 
@@ -719,7 +924,10 @@ function renderSubject(
 	}
 
 	if (invalidPath) return theme.fg("error", truncateToWidth("[无效参数]", maxWidth, "…"));
-	return stylePath(displayPath || (name === "ls" ? "." : "…"), "", maxWidth, theme, fileLink);
+	const editRange = name === "edit" && typeof editLine === "number" && Number.isFinite(editLine) && editLine > 0
+		? `:${Math.floor(editLine)}`
+		: "";
+	return stylePath(displayPath || (name === "ls" ? "." : "…"), editRange, maxWidth, theme, fileLink);
 }
 
 function headerLine(
@@ -733,9 +941,22 @@ function headerLine(
 		metrics: MetricSegment[];
 		codemodeLabel?: string;
 		preferRawCommand?: boolean;
+		editLine?: number;
+		genericFallback?: boolean;
 	},
 ): Line {
-	const { name, args, cwd, symbol, statusColor, metrics, codemodeLabel, preferRawCommand = false } = options;
+	const {
+		name,
+		args,
+		cwd,
+		symbol,
+		statusColor,
+		metrics,
+		codemodeLabel,
+		preferRawCommand = false,
+		editLine,
+		genericFallback = false,
+	} = options;
 	return (width) => {
 		const label = displayToolName(name);
 		const paddedName = width >= minAlignedRowWidth && label.length < toolNamePadWidth
@@ -753,7 +974,7 @@ function headerLine(
 		const showMetrics = renderedMetrics.width > 0;
 		const metricJoin = showMetrics ? theme.fg("dim", "  · ") + renderedMetrics.text : "";
 		const subjectBudget = showMetrics ? available - renderedMetrics.width - 4 : available;
-		const subject = renderSubject(name, args, cwd, subjectBudget, theme, codemodeLabel, preferRawCommand);
+		const subject = renderSubject(name, args, cwd, subjectBudget, theme, codemodeLabel, preferRawCommand, editLine, genericFallback);
 		if (!subject) {
 			const fallbackMetrics = fitMetrics(theme, metrics, available);
 			return fallbackMetrics.width > 0
@@ -908,6 +1129,7 @@ function buildToolLines(
 	theme: Theme,
 	fffSearch: boolean,
 	webAccess: boolean,
+	genericFallback: boolean,
 	row: RowState,
 ): Line[] {
 	const shell = name === "bash" || name === "powershell";
@@ -1138,9 +1360,26 @@ function buildToolLines(
 		if (truncated && !fullOutputPath && !fullOutputError) {
 			metrics.push({ text: "截断", color: "warning", priority: 0 });
 		}
+	} else if (genericFallback) {
+		const imageCount = result.content.filter((block) => block.type === "image").length;
+		if (contentLines.length > 0) {
+			metrics.push({ text: `${contentLines.length} 行`, color: "muted", priority: 1 });
+		} else if (imageCount === 0) {
+			metrics.push({ text: "无输出", color: "dim", priority: 1 });
+		}
+		if (imageCount > 0) {
+			metrics.push({ text: `${imageCount} 图`, color: "syntaxVariable", priority: 1 });
+		}
+		if (truncated && !fullOutputPath) {
+			metrics.push({ text: "截断", color: "warning", priority: 0 });
+		}
 	}
 
 	if (duration) metrics.push({ text: duration, color: durationColor(elapsedMs), priority: 2 });
+
+	const editLine = name === "edit" && typeof details?.firstChangedLine === "number" && details.firstChangedLine > 0
+		? details.firstChangedLine
+		: undefined;
 
 	const out: Line[] = [
 		headerLine(theme, {
@@ -1151,6 +1390,8 @@ function buildToolLines(
 			statusColor,
 			metrics,
 			preferRawCommand: isError,
+			editLine,
+			genericFallback,
 		}),
 	];
 
@@ -1232,16 +1473,38 @@ function getNativeBoxBg(theme: Theme, isPartial: boolean, isError: boolean): (te
 	return (text) => theme.bg(token, text);
 }
 
+function buildSplitDiffHeader(
+	args: Record<string, unknown> | undefined,
+	details: ResultDetails | undefined,
+	cwd: string,
+	theme: Theme,
+): string {
+	const rawPath = oneLine(args?.file_path ?? args?.path);
+	const displayPath = shortenPath(rawPath, cwd) || "…";
+	const fileLink = buildFileLink(rawPath, cwd);
+	const range = typeof details?.firstChangedLine === "number" && details.firstChangedLine > 0
+		? `:${Math.floor(details.firstChangedLine)}`
+		: "";
+	const styledPath = stylePath(displayPath, range, 72, theme, fileLink);
+	const counts = countDiffLines(details?.diff);
+	const statParts: string[] = [];
+	if (counts?.added) statParts.push(theme.fg("toolDiffAdded", `+${counts.added}`));
+	if (counts?.removed) statParts.push(theme.fg("toolDiffRemoved", `−${counts.removed}`));
+	const stats = statParts.length > 0 ? `  ${statParts.join(" ")}` : "";
+	return `${theme.fg("syntaxFunction", theme.bold("edit"))} ${styledPath}${stats}`;
+}
+
 export default function (pi: ExtensionAPI): void {
 	pi.registerToolRenderer((name, next) => {
 		const base = next();
-		if (!base || !tools.has(name)) return base;
+		if (!base) return base;
 		const source = pi.getAllTools().find((tool) => tool.name === name)?.sourceInfo;
-		const builtin = source?.path === `builtin:${name}` || (name === "tool_search" && source?.path === "builtin:tool-search");
+		const builtin = tools.has(name) && (source?.path === `builtin:${name}` || (name === "tool_search" && source?.path === "builtin:tool-search"));
 		const fffSearch = searchTools.has(name) && fffPackage.test(source?.source ?? "");
 		const webAccess = webTools.has(name) && webAccessPackage.test(source?.source ?? "");
-		if (!builtin && !fffSearch && !webAccess) return base;
-		if (!webAccess && name !== "tool_search" && (!base.renderCall || !base.renderResult)) return base;
+		const genericFallback = !builtin && !fffSearch && !webAccess && !tools.has(name) && !base.renderCall && !base.renderResult && base.renderShell !== "self";
+		if (!builtin && !fffSearch && !webAccess && !genericFallback) return base;
+		if (!webAccess && !genericFallback && name !== "tool_search" && (!base.renderCall || !base.renderResult)) return base;
 
 		const renderCall = base.renderCall ?? ((args: unknown, theme: Theme) => fallbackCallComponent(name, args, theme));
 		const renderResult = base.renderResult ?? ((result: AgentToolResult<unknown>, _opts: unknown, theme: Theme, ctx?: RenderContext) =>
@@ -1267,6 +1530,10 @@ export default function (pi: ExtensionAPI): void {
 					if (context.expanded) {
 						stopAnimation(row);
 						if (nativeSelf) {
+							if (edit) {
+								row.callSlot = new ToggleSlot(row.nativeCall);
+								return row.callSlot;
+							}
 							row.callSlot = undefined;
 							return row.nativeCall;
 						}
@@ -1312,6 +1579,7 @@ export default function (pi: ExtensionAPI): void {
 					symbol: animating ? activeSymbol(row) : "●",
 					statusColor: pendingColor,
 					metrics,
+					genericFallback,
 				});
 				row.callSlot = new ToggleSlot(
 					new CompactLines([pendingLine], context.outputPad, animating ? () => scheduleAnimation(row) : undefined),
@@ -1326,7 +1594,7 @@ export default function (pi: ExtensionAPI): void {
 				// A native timer may stay active after a tool was expanded during execution.
 				// Pass it the final result even if the row has been collapsed in the meantime.
 				if (options.expanded || (edit && (!row.ticking || !row.nativeResult)) || (row.nativeTimerPending && !options.isPartial)) {
-					if (options.expanded && !nativeSelf && (!row.nativeCall || !row.nativeCallExpanded)) {
+					if (options.expanded && (!nativeSelf || edit) && (!row.nativeCall || !row.nativeCallExpanded)) {
 						const callArgs = row.args ?? (context.args as Record<string, unknown> | undefined);
 						row.nativeCall = renderCall(callArgs, theme, { ...context, expanded: true, lastComponent: row.nativeCall });
 						row.nativeCallExpanded = true;
@@ -1335,6 +1603,12 @@ export default function (pi: ExtensionAPI): void {
 					row.nativeTimerPending = nativeTimer && options.isPartial;
 					if (options.expanded) {
 						stopAnimation(row);
+						if (edit && !isError && typeof details?.diff === "string" && details.diff) {
+							row.callSlot?.hide();
+							const callArgs = row.args ?? (context.args as Record<string, unknown> | undefined);
+							const header = buildSplitDiffHeader(callArgs, details, context.cwd, theme);
+							return new SplitDiffExpandedComponent(details.diff, header, context.outputPad, theme, row.nativeCall, row.nativeResult);
+						}
 						if (nativeSelf) return row.nativeResult;
 						row.callSlot?.hide();
 						const box = row.expandedBox ??= new Box(context.outputPad, 1, getNativeBoxBg(theme, options.isPartial, isError));
@@ -1358,7 +1632,7 @@ export default function (pi: ExtensionAPI): void {
 				const args = row.args ?? (context.args as Record<string, unknown> | undefined);
 				const lines = codemode
 					? buildCodemodeLines(args, result, context, theme, row)
-					: buildToolLines(name, args, result, context, theme, fffSearch, webAccess, row);
+					: buildToolLines(name, args, result, context, theme, fffSearch, webAccess, genericFallback, row);
 				return new CompactLines(lines, context.outputPad, animating ? () => scheduleAnimation(row) : undefined);
 			},
 		};
