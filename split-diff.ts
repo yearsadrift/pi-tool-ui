@@ -1,6 +1,7 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
 	replaceControlCharacters,
+	sliceByColumn,
 	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
@@ -18,10 +19,20 @@ interface DiffPair {
 	kind: "context" | "ellipsis" | "change";
 	oldLine?: ParsedLine;
 	newLine?: ParsedLine;
+	oldStyled?: string;
+	newStyled?: string;
+}
+
+export interface PreparedSplitDiff {
+	pairs: DiffPair[];
+	maxNumWidth: number;
 }
 
 const diffLinePattern = /^([+-\s])(\s*\d*)\s(.*)$/;
+const hunkHeaderPattern = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 const maxWordDiffTokens = 120;
+const maxAlignMatrixCells = 2500;
+const minPairSimilarity = 0.45;
 
 function sanitizeCode(text: string): string {
 	return replaceControlCharacters(stripTerminalSequences(text).replace(/\t/g, "   "));
@@ -37,10 +48,216 @@ function parseDiffLine(line: string): ParsedLine | undefined {
 	};
 }
 
+function tokenizeWords(text: string): string[] {
+	return text.match(/\s+|[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g) ?? [];
+}
+
+function lineSimilarity(a: string, b: string): number {
+	const aTrim = a.trim();
+	const bTrim = b.trim();
+	if (aTrim === bTrim) return aTrim.length > 0 ? 1 : 0.5;
+	if (!aTrim || !bTrim) return 0;
+
+	const aTokens = tokenizeWords(aTrim).filter((tok) => !/^\s+$/.test(tok));
+	const bTokens = tokenizeWords(bTrim).filter((tok) => !/^\s+$/.test(tok));
+	if (aTokens.length === 0 || bTokens.length === 0) return 0;
+
+	const counts = new Map<string, number>();
+	let aWeight = 0;
+	for (const tok of aTokens) {
+		counts.set(tok, (counts.get(tok) ?? 0) + 1);
+		aWeight += tok.length;
+	}
+	let bWeight = 0;
+	let matchedWeight = 0;
+	for (const tok of bTokens) {
+		bWeight += tok.length;
+		const rem = counts.get(tok) ?? 0;
+		if (rem > 0) {
+			counts.set(tok, rem - 1);
+			matchedWeight += tok.length;
+		}
+	}
+	return (2 * matchedWeight) / (aWeight + bWeight);
+}
+
+function alignChangeBlock(removed: ParsedLine[], added: ParsedLine[]): DiffPair[] {
+	const rLen = removed.length;
+	const aLen = added.length;
+	if (rLen === 0) {
+		return added.map((newLine) => ({ kind: "change", newLine }));
+	}
+	if (aLen === 0) {
+		return removed.map((oldLine) => ({ kind: "change", oldLine }));
+	}
+	if (rLen === 1 && aLen === 1) {
+		return [{ kind: "change", oldLine: removed[0], newLine: added[0] }];
+	}
+	if (rLen * aLen > maxAlignMatrixCells) {
+		const count = Math.max(rLen, aLen);
+		const out: DiffPair[] = [];
+		for (let k = 0; k < count; k++) {
+			out.push({ kind: "change", oldLine: removed[k], newLine: added[k] });
+		}
+		return out;
+	}
+
+	const scores: number[][] = Array.from({ length: rLen }, (_, i) =>
+		Array.from({ length: aLen }, (_, j) => lineSimilarity(removed[i]!.content, added[j]!.content)),
+	);
+	const dp: number[][] = Array.from({ length: rLen + 1 }, () => new Array<number>(aLen + 1).fill(0));
+	// 0 = skip removed, 1 = skip added, 2 = pair (i, j)
+	const choice: number[][] = Array.from({ length: rLen + 1 }, () => new Array<number>(aLen + 1).fill(0));
+
+	for (let i = rLen - 1; i >= 0; i--) {
+		for (let j = aLen - 1; j >= 0; j--) {
+			const skipOld = dp[i + 1]![j]!;
+			const skipNew = dp[i]![j + 1]!;
+			let best = skipOld;
+			let dir = 0;
+			if (skipNew > best) {
+				best = skipNew;
+				dir = 1;
+			}
+			const sim = scores[i]![j]!;
+			if (sim >= minPairSimilarity) {
+				const pairScore = sim + dp[i + 1]![j + 1]!;
+				if (pairScore > best) {
+					best = pairScore;
+					dir = 2;
+				}
+			}
+			dp[i]![j] = best;
+			choice[i]![j] = dir;
+		}
+	}
+
+	const pairs: DiffPair[] = [];
+	let i = 0;
+	let j = 0;
+	while (i < rLen || j < aLen) {
+		if (i < rLen && j < aLen && choice[i]![j] === 2) {
+			pairs.push({ kind: "change", oldLine: removed[i], newLine: added[j] });
+			i++;
+			j++;
+		} else if (i < rLen && (j === aLen || choice[i]![j] === 0)) {
+			pairs.push({ kind: "change", oldLine: removed[i] });
+			i++;
+		} else {
+			pairs.push({ kind: "change", newLine: added[j] });
+			j++;
+		}
+	}
+	return pairs;
+}
+
+function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumWidth: number } | undefined {
+	const rawLines = patchText.replace(/\r\n?/g, "\n").split("\n");
+	const pairs: DiffPair[] = [];
+	let maxNumWidth = 2;
+	const noteNum = (num: string) => {
+		if (num.length > maxNumWidth) maxNumWidth = num.length;
+	};
+
+	let hunkCount = 0;
+	let inHunk = false;
+	let oldNum = 1;
+	let newNum = 1;
+	let i = 0;
+
+	while (i < rawLines.length) {
+		const raw = rawLines[i]!;
+		if (raw === "" && i === rawLines.length - 1) break;
+
+		const hunkMatch = raw.match(hunkHeaderPattern);
+		if (hunkMatch) {
+			if (hunkCount > 0) pairs.push({ kind: "ellipsis" });
+			hunkCount++;
+			inHunk = true;
+			oldNum = Number.parseInt(hunkMatch[1]!, 10);
+			newNum = Number.parseInt(hunkMatch[2]!, 10);
+			i++;
+			continue;
+		}
+
+		if (!inHunk) {
+			i++;
+			continue;
+		}
+
+		if (raw.startsWith("\\ No newline")) {
+			i++;
+			continue;
+		}
+
+		if (raw.startsWith("-")) {
+			const removed: ParsedLine[] = [];
+			while (i < rawLines.length && rawLines[i]!.startsWith("-") && !rawLines[i]!.startsWith("--- ")) {
+				const num = String(oldNum++);
+				noteNum(num);
+				removed.push({ prefix: "-", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
+				i++;
+			}
+			// Skip "\ No newline at end of file" between removed and added lines in a hunk.
+			while (i < rawLines.length && rawLines[i]!.startsWith("\\ No newline")) i++;
+			const added: ParsedLine[] = [];
+			while (i < rawLines.length && rawLines[i]!.startsWith("+") && !rawLines[i]!.startsWith("+++ ")) {
+				const num = String(newNum++);
+				noteNum(num);
+				added.push({ prefix: "+", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
+				i++;
+			}
+			pairs.push(...alignChangeBlock(removed, added));
+			continue;
+		}
+
+		if (raw.startsWith("+")) {
+			const added: ParsedLine[] = [];
+			while (i < rawLines.length && rawLines[i]!.startsWith("+") && !rawLines[i]!.startsWith("+++ ")) {
+				const num = String(newNum++);
+				noteNum(num);
+				added.push({ prefix: "+", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
+				i++;
+			}
+			pairs.push(...alignChangeBlock([], added));
+			continue;
+		}
+
+		if (raw.startsWith(" ")) {
+			const oldStr = String(oldNum++);
+			const newStr = String(newNum++);
+			noteNum(oldStr);
+			noteNum(newStr);
+			const content = sanitizeCode(raw.slice(1));
+			pairs.push({
+				kind: "context",
+				oldLine: { prefix: " ", lineNum: oldStr, content },
+				newLine: { prefix: " ", lineNum: newStr, content },
+			});
+			i++;
+			continue;
+		}
+
+		// File header for a subsequent file or unknown line ends current hunk.
+		inHunk = false;
+		i++;
+	}
+
+	return hunkCount > 0 ? { pairs, maxNumWidth } : undefined;
+}
+
+function parseLineNumber(raw: string): number | undefined {
+	if (!raw) return undefined;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 function parseDiffPairs(diffText: string): { pairs: DiffPair[]; maxNumWidth: number } {
 	const rawLines = diffText.replace(/\r\n?/g, "\n").split("\n");
 	const pairs: DiffPair[] = [];
 	let maxNumWidth = 2;
+	let lineDelta = 0;
+	let lastContextOldNum: number | undefined;
 	const noteNum = (num: string) => {
 		if (num.length > maxNumWidth) maxNumWidth = num.length;
 	};
@@ -52,6 +269,7 @@ function parseDiffPairs(diffText: string): { pairs: DiffPair[]; maxNumWidth: num
 		const parsed = parseDiffLine(raw);
 		if (!parsed) {
 			pairs.push({ kind: "context", oldLine: { prefix: " ", lineNum: "", content: sanitizeCode(raw) } });
+			lastContextOldNum = undefined;
 			i++;
 			continue;
 		}
@@ -72,28 +290,54 @@ function parseDiffPairs(diffText: string): { pairs: DiffPair[]; maxNumWidth: num
 				added.push(p);
 				i++;
 			}
-			const count = Math.max(removed.length, added.length);
-			for (let k = 0; k < count; k++) {
-				pairs.push({ kind: "change", oldLine: removed[k], newLine: added[k] });
+			const firstOld = parseLineNumber(removed[0]?.lineNum ?? "");
+			const firstNew = parseLineNumber(added[0]?.lineNum ?? "");
+			if (firstOld !== undefined && firstNew !== undefined) {
+				lineDelta = (firstNew - firstOld) + (added.length - removed.length);
+			} else {
+				lineDelta += added.length - removed.length;
 			}
+			lastContextOldNum = undefined;
+			pairs.push(...alignChangeBlock(removed, added));
 		} else if (parsed.prefix === "+") {
-			noteNum(parsed.lineNum);
-			pairs.push({ kind: "change", newLine: parsed });
-			i++;
+			const added: ParsedLine[] = [];
+			while (i < rawLines.length) {
+				const p = parseDiffLine(rawLines[i]!);
+				if (!p || p.prefix !== "+") break;
+				noteNum(p.lineNum);
+				added.push(p);
+				i++;
+			}
+			const firstNew = parseLineNumber(added[0]?.lineNum ?? "");
+			if (lastContextOldNum !== undefined && firstNew !== undefined) {
+				lineDelta = (firstNew - (lastContextOldNum + 1)) + added.length;
+			} else {
+				lineDelta += added.length;
+			}
+			lastContextOldNum = undefined;
+			pairs.push(...alignChangeBlock([], added));
 		} else if (!parsed.lineNum && parsed.content.trim() === "...") {
 			pairs.push({ kind: "ellipsis" });
+			lastContextOldNum = undefined;
 			i++;
 		} else {
 			noteNum(parsed.lineNum);
-			pairs.push({ kind: "context", oldLine: parsed, newLine: parsed });
+			const oldNum = parseLineNumber(parsed.lineNum);
+			let newLine: ParsedLine = parsed;
+			if (oldNum !== undefined) {
+				const newNum = Math.max(1, oldNum + lineDelta);
+				const newNumStr = String(newNum);
+				noteNum(newNumStr);
+				newLine = { ...parsed, lineNum: newNumStr };
+				lastContextOldNum = oldNum;
+			} else {
+				lastContextOldNum = undefined;
+			}
+			pairs.push({ kind: "context", oldLine: parsed, newLine });
 			i++;
 		}
 	}
 	return { pairs, maxNumWidth };
-}
-
-function tokenizeWords(text: string): string[] {
-	return text.match(/\s+|[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g) ?? [];
 }
 
 function renderWordDiff(oldText: string, newText: string, theme: Theme): { oldStyled: string; newStyled: string } {
@@ -148,22 +392,38 @@ function renderWordDiff(oldText: string, newText: string, theme: Theme): { oldSt
 	};
 }
 
+export function prepareSplitDiff(diff: string, theme: Theme, patch?: string): PreparedSplitDiff {
+	const parsed = (typeof patch === "string" && patch ? parseUnifiedPatchPairs(patch) : undefined) ?? parseDiffPairs(diff);
+	const pairs = parsed.pairs.map((pair): DiffPair => {
+		if (pair.kind !== "change" || !pair.oldLine || !pair.newLine) return pair;
+		const intra = renderWordDiff(pair.oldLine.content, pair.newLine.content, theme);
+		return { ...pair, oldStyled: intra.oldStyled, newStyled: intra.newStyled };
+	});
+	return { pairs, maxNumWidth: parsed.maxNumWidth };
+}
+
 function padRightVisible(text: string, targetWidth: number): string {
 	const w = visibleWidth(text);
 	if (w >= targetWidth) return truncateToWidth(text, targetWidth, "…");
 	return text + " ".repeat(targetWidth - w);
 }
 
-function wrapPlain(text: string, maxWidth: number): string[] {
+function wrapByColumn(text: string, maxWidth: number): string[] {
 	if (maxWidth <= 0) return [""];
-	if (visibleWidth(text) <= maxWidth) return [text];
+	const total = visibleWidth(text);
+	if (total <= maxWidth) return [text];
 	const chunks: string[] = [];
-	let rest = text;
-	while (rest.length > 0) {
-		const piece = truncateToWidth(rest, maxWidth, "");
-		if (!piece) break;
+	let col = 0;
+	while (col < total) {
+		let piece = sliceByColumn(text, col, maxWidth, true);
+		let pieceWidth = visibleWidth(piece);
+		if (pieceWidth <= 0) {
+			piece = sliceByColumn(text, col, maxWidth, false);
+			pieceWidth = visibleWidth(piece);
+			if (pieceWidth <= 0) break;
+		}
 		chunks.push(piece);
-		rest = rest.slice(piece.length);
+		col += pieceWidth;
 	}
 	return chunks.length > 0 ? chunks : [""];
 }
@@ -173,7 +433,7 @@ function paintBgLine(inner: string, width: number, padding: number, theme: Theme
 	const contentWidth = width - padding * 2;
 	const fitted = padRightVisible(inner, contentWidth);
 	const bgAnsi = theme.getBgAnsi("toolSuccessBg");
-	const safe = bgAnsi ? fitted.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`) : fitted;
+	const safe = bgAnsi ? fitted.replace(/\x1b\[(?:0|49)m/g, (seq) => `${seq}${bgAnsi}`) : fitted;
 	return theme.bg("toolSuccessBg", margin + safe + margin);
 }
 
@@ -196,21 +456,36 @@ function renderCell(
 	return padRightVisible(gutter + body, paneWidth);
 }
 
-export function renderSplitDiffLines(options: {
-	diff: string;
+function renderWrappedContextCell(
+	lineNum: string,
+	chunk: string,
+	numWidth: number,
+	paneWidth: number,
+	theme: Theme,
+): string {
+	const num = lineNum.padStart(numWidth);
+	const gutter = theme.fg("dim", num) + "   ";
+	const body = theme.fg("toolDiffContext", chunk);
+	return padRightVisible(gutter + body, paneWidth);
+}
+
+export function renderPreparedSplitDiff(options: {
+	prepared: PreparedSplitDiff;
 	width: number;
 	padding: number;
 	theme: Theme;
 	header: string;
 }): string[] {
-	const { diff, width, theme, header } = options;
+	const { prepared, width, theme, header } = options;
+	const { pairs, maxNumWidth } = prepared;
 	const padding = Math.min(options.padding, Math.floor((width - 1) / 2));
 	const inner = width - padding * 2;
 	const separator = theme.fg("dim", " │ ");
 	const sepWidth = 3;
-	const paneWidth = Math.floor((inner - sepWidth) / 2);
-	const { pairs, maxNumWidth } = parseDiffPairs(diff);
-	const codeBudget = Math.max(8, paneWidth - maxNumWidth - 3);
+	const leftPaneWidth = Math.floor((inner - sepWidth) / 2);
+	const rightPaneWidth = inner - leftPaneWidth - sepWidth;
+	const codeBudget = Math.max(8, leftPaneWidth - maxNumWidth - 3);
+	const rightCodeBudget = Math.max(8, rightPaneWidth - maxNumWidth - 3);
 	const fullCodeBudget = Math.max(12, inner - maxNumWidth - 3);
 
 	const out: string[] = [];
@@ -226,48 +501,81 @@ export function renderSplitDiffLines(options: {
 			continue;
 		}
 		if (pair.kind === "context") {
-			const left = renderCell(pair.oldLine, " ", "toolDiffContext", undefined, maxNumWidth, paneWidth, theme);
-			const right = renderCell(pair.newLine ?? pair.oldLine, " ", "toolDiffContext", undefined, maxNumWidth, inner - paneWidth - sepWidth, theme);
-			out.push(paintBgLine(left + separator + right, width, padding, theme));
+			const oldLine = pair.oldLine;
+			const newLine = pair.newLine ?? pair.oldLine;
+			const oldText = oldLine?.content ?? "";
+			const newText = newLine?.content ?? "";
+			if (visibleWidth(oldText) <= codeBudget && visibleWidth(newText) <= rightCodeBudget) {
+				const left = renderCell(oldLine, " ", "toolDiffContext", undefined, maxNumWidth, leftPaneWidth, theme);
+				const right = renderCell(newLine, " ", "toolDiffContext", undefined, maxNumWidth, rightPaneWidth, theme);
+				out.push(paintBgLine(left + separator + right, width, padding, theme));
+			} else {
+				const contextBudget = Math.min(codeBudget, rightCodeBudget);
+				const leftWrapped = oldLine ? wrapByColumn(oldText, contextBudget) : [];
+				const rightWrapped = newLine ? wrapByColumn(newText, contextBudget) : [];
+				const rowCount = Math.max(leftWrapped.length, rightWrapped.length, 1);
+				for (let w = 0; w < rowCount; w++) {
+					const left = w < leftWrapped.length
+						? renderWrappedContextCell(w === 0 ? (oldLine?.lineNum ?? "") : "", leftWrapped[w]!, maxNumWidth, leftPaneWidth, theme)
+						: " ".repeat(leftPaneWidth);
+					const right = w < rightWrapped.length
+						? renderWrappedContextCell(w === 0 ? (newLine?.lineNum ?? "") : "", rightWrapped[w]!, maxNumWidth, rightPaneWidth, theme)
+						: " ".repeat(rightPaneWidth);
+					out.push(paintBgLine(left + separator + right, width, padding, theme));
+				}
+			}
 			continue;
 		}
 
 		const oldPlain = pair.oldLine?.content ?? "";
 		const newPlain = pair.newLine?.content ?? "";
-		const overflows = (pair.oldLine && visibleWidth(oldPlain) > codeBudget) || (pair.newLine && visibleWidth(newPlain) > codeBudget);
+		const overflows = (pair.oldLine && visibleWidth(oldPlain) > codeBudget) || (pair.newLine && visibleWidth(newPlain) > rightCodeBudget);
 		if (overflows) {
-			// Preserve full readability when either side would clip in a half-width pane.
+			// Preserve full readability (and word-level highlights) when either side would clip in a half-width pane.
 			if (pair.oldLine) {
-				const wrapped = wrapPlain(oldPlain, fullCodeBudget);
+				const source = pair.oldStyled ?? theme.fg("toolDiffRemoved", oldPlain);
+				const wrapped = wrapByColumn(source, fullCodeBudget);
 				for (let w = 0; w < wrapped.length; w++) {
 					const num = (w === 0 ? pair.oldLine.lineNum : "").padStart(maxNumWidth);
 					const prefix = theme.fg("dim", num) + " " + theme.fg("toolDiffRemoved", w === 0 ? "−" : " ") + " ";
-					out.push(paintBgLine(prefix + theme.fg("toolDiffRemoved", wrapped[w]!), width, padding, theme));
+					out.push(paintBgLine(prefix + wrapped[w]!, width, padding, theme));
 				}
 			}
 			if (pair.newLine) {
-				const wrapped = wrapPlain(newPlain, fullCodeBudget);
+				const source = pair.newStyled ?? theme.fg("toolDiffAdded", newPlain);
+				const wrapped = wrapByColumn(source, fullCodeBudget);
 				for (let w = 0; w < wrapped.length; w++) {
 					const num = (w === 0 ? pair.newLine.lineNum : "").padStart(maxNumWidth);
 					const prefix = theme.fg("dim", num) + " " + theme.fg("toolDiffAdded", w === 0 ? "+" : " ") + " ";
-					out.push(paintBgLine(prefix + theme.fg("toolDiffAdded", wrapped[w]!), width, padding, theme));
+					out.push(paintBgLine(prefix + wrapped[w]!, width, padding, theme));
 				}
 			}
 			continue;
 		}
 
-		let oldStyled: string | undefined;
-		let newStyled: string | undefined;
-		if (pair.oldLine && pair.newLine) {
-			const intra = renderWordDiff(oldPlain, newPlain, theme);
-			oldStyled = intra.oldStyled;
-			newStyled = intra.newStyled;
-		}
-		const left = renderCell(pair.oldLine, "−", "toolDiffRemoved", oldStyled, maxNumWidth, paneWidth, theme);
-		const right = renderCell(pair.newLine, "+", "toolDiffAdded", newStyled, maxNumWidth, inner - paneWidth - sepWidth, theme);
+		const left = renderCell(pair.oldLine, "−", "toolDiffRemoved", pair.oldStyled, maxNumWidth, leftPaneWidth, theme);
+		const right = renderCell(pair.newLine, "+", "toolDiffAdded", pair.newStyled, maxNumWidth, rightPaneWidth, theme);
 		out.push(paintBgLine(left + separator + right, width, padding, theme));
 	}
 
 	out.push(blank);
 	return out;
+}
+
+export function renderSplitDiffLines(options: {
+	diff: string;
+	patch?: string;
+	width: number;
+	padding: number;
+	theme: Theme;
+	header: string;
+}): string[] {
+	const prepared = prepareSplitDiff(options.diff, options.theme, options.patch);
+	return renderPreparedSplitDiff({
+		prepared,
+		width: options.width,
+		padding: options.padding,
+		theme: options.theme,
+		header: options.header,
+	});
 }

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const packageDir = fileURLToPath(new URL("../", import.meta.url));
@@ -9,10 +11,25 @@ export const fixture = fileURLToPath(new URL("fixtures/provider.ts", import.meta
 export const builtIns = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 export const png = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGMMqFjAgA0wYRUdtBIAHTcBeMwxqO4AAAAASUVORK5CYII=";
 const install = process.env.PI_MANAGED_INSTALL_ROOT ?? join(homedir(), ".pi", "agent", "install");
-const explicitRoot = process.env.PI_TOOL_UI_PI_ROOT;
-const currentVersion = explicitRoot ? undefined : (await readFile(join(install, "current-version"), "utf8")).trim();
-export const root = resolve(explicitRoot ??
-	join(install, "releases", currentVersion, "node_modules", "@earendil-works", "pi-coding-agent"));
+async function findPiRoot() {
+	if (process.env.PI_TOOL_UI_PI_ROOT) return process.env.PI_TOOL_UI_PI_ROOT;
+	const versionFile = join(install, "current-version");
+	if (existsSync(versionFile) || process.env.PI_MANAGED_INSTALL_ROOT) {
+		const version = (await readFile(versionFile, "utf8")).trim();
+		return join(install, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent");
+	}
+	const windows = process.platform === "win32";
+	const nodePrefix = resolve(dirname(process.execPath), windows ? "." : "..");
+	const modulesDir = windows ? "node_modules" : "lib/node_modules";
+	for (const prefix of [nodePrefix, process.env.npm_config_global_prefix]) {
+		if (!prefix) continue;
+		const candidate = join(prefix, modulesDir, "@earendil-works", "pi-coding-agent");
+		if (existsSync(join(candidate, "package.json"))) return candidate;
+	}
+	throw new Error("Set PI_TOOL_UI_PI_ROOT to the installed @earendil-works/pi-coding-agent package directory");
+}
+export const root = resolve(await findPiRoot());
+const requireFromHost = createRequire(join(root, "package.json"));
 const { version: hostVersion } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 export const importPi = (file) => import(pathToFileURL(join(root, "dist", file)).href);
 
@@ -33,7 +50,7 @@ export async function loadHost(agentDir) {
 	process.env.PI_OFFLINE = "1";
 	const [api, tui, { withBuiltInRenderers }] = await Promise.all([
 		importPi("index.js"),
-		importPi("../../pi-tui/dist/index.js"),
+		import(pathToFileURL(requireFromHost.resolve("@earendil-works/pi-tui")).href),
 		importPi("core/tools/renderers/index.js"),
 	]);
 	assert.equal(api.VERSION, hostVersion);

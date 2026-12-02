@@ -14,7 +14,14 @@ const { createChatViewport } = await importPi("modes/interactive/chat-viewport.j
 const { session } = await createSession(api, paths, { codemode: true });
 api.initTheme("dark");
 tui.setKeybindings(new KeybindingsManager());
-after(async () => { session.dispose(); await rm(paths.cwd, { recursive: true, force: true }); });
+const prevLangEnv = process.env.PI_TOOL_UI_LANG;
+delete process.env.PI_TOOL_UI_LANG;
+after(async () => {
+	if (prevLangEnv === undefined) delete process.env.PI_TOOL_UI_LANG;
+	else process.env.PI_TOOL_UI_LANG = prevLangEnv;
+	session.dispose();
+	await rm(paths.cwd, { recursive: true, force: true });
+});
 
 const plain = (lines) => lines.map((line) => tui.stripTerminalSequences(line).trim()).filter(Boolean);
 const result = (text, extra = {}) => ({ content: [{ type: "text", text }], details: undefined, ...extra });
@@ -30,7 +37,8 @@ test("built-ins use transparent self-framed single-line layout when settled and 
 	const labelOf = (name) => name === "powershell" ? "pwsh" : name;
 	const padName = (name) => {
 		const label = labelOf(name);
-		return label.length < 8 ? label.padEnd(8) : label;
+		const pad = Math.max(0, 8 - tui.visibleWidth(label));
+		return label + " ".repeat(pad);
 	};
 	for (const name of builtIns) {
 		const shell = name === "bash" || name === "powershell";
@@ -42,20 +50,20 @@ test("built-ins use transparent self-framed single-line layout when settled and 
 		const pendingRaw = row.render(90);
 		assert.equal(pendingRaw.length, 2, name + " pending total rows");
 		if (name === "write") {
-			assert.deepEqual(plain(pendingRaw), [`· ${padName(name)}  ${subject}  · 生成中 · 3 行`]);
+			assert.deepEqual(plain(pendingRaw), [`· ${padName(name)}  ${subject}  · generating · 3 lines`]);
 			row.setArgsComplete();
-			assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · 等待结果`]);
+			assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · waiting`]);
 		} else {
-			assert.deepEqual(plain(pendingRaw), [`· ${padName(name)}  ${subject}  · 等待结果`]);
+			assert.deepEqual(plain(pendingRaw), [`· ${padName(name)}  ${subject}  · waiting`]);
 		}
 
 		row.markExecutionStarted();
-		assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · 运行中`]);
+		assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · running`]);
 
 		// Streaming shell shows live output on 2nd branch line and live line count; other tools stay compact
 		row.updateResult(result("测试实时输出"), true);
 		if (shell) {
-			assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · 运行中 · 1 行`, "└─ 测试实时输出"]);
+			assert.deepEqual(plain(row.render(90)), [`· ${padName(name)}  ${subject}  · running · 1 line`, "└─ 测试实时输出"]);
 		} else {
 			assert.equal(plain(row.render(90)).length, 1, name + " partial");
 		}
@@ -79,7 +87,7 @@ test("per-tool smart metrics, colored diff stats, relative paths and tail-preser
 	// read with relative cwd shortening + line count + duration
 	const readRow = toolRow("read", { path: join(paths.cwd, "sub", "中文.ts"), offset: 10, limit: 25 });
 	readRow.updateResult(result("l1\nl2\nl3", { durationMs: 12 }));
-	assert.deepEqual(plain(readRow.render(90)), ["● read      sub/中文.ts:10-34  · 3 行 · 12ms"]);
+	assert.deepEqual(plain(readRow.render(90)), ["● read      sub/中文.ts:10-34  · 3 lines · 12ms"]);
 
 	// edit with colored +added / -removed diff counts
 	const editRow = toolRow("edit", { path: join(paths.cwd, "src", "app.ts"), edits: [{ oldText: "a", newText: "b" }] });
@@ -92,20 +100,20 @@ test("per-tool smart metrics, colored diff stats, relative paths and tail-preser
 	// write with line count and KB size
 	const writeRow = toolRow("write", { path: "notes.md", content: "x".repeat(2048) + "\nsecond" });
 	writeRow.updateResult(result("ok", { durationMs: 5 }));
-	assert.deepEqual(plain(writeRow.render(90)), ["● write     notes.md  · 2 行 · 2.0 KB · 5ms"]);
+	assert.deepEqual(plain(writeRow.render(90)), ["● write     notes.md  · 2 lines · 2.0 KB · 5ms"]);
 
 	// grep / find / ls counts
 	const grepRow = toolRow("grep", { path: "src", pattern: "renderShell" });
 	grepRow.updateResult(result("a.ts:1:renderShell\nb.ts:4:renderShell"));
-	assert.deepEqual(plain(grepRow.render(90)), ['● grep      "renderShell"  src  · 2 处匹配']);
+	assert.deepEqual(plain(grepRow.render(90)), ['● grep      "renderShell"  src  · 2 matches']);
 
 	const findRow = toolRow("find", { path: ".", pattern: "*.ts" });
 	findRow.updateResult(result("a.ts\nb.ts\nc.ts"));
-	assert.deepEqual(plain(findRow.render(90)), ['● find      "*.ts"  · 3 个文件']);
+	assert.deepEqual(plain(findRow.render(90)), ['● find      "*.ts"  · 3 files']);
 
 	const lsRow = toolRow("ls", { path: "." });
 	lsRow.updateResult(result("a.ts\nb.ts"));
-	assert.deepEqual(plain(lsRow.render(90)), ["● ls        .  · 2 项"]);
+	assert.deepEqual(plain(lsRow.render(90)), ["● ls        .  · 2 items"]);
 
 	// Deep path preserves basename when truncated
 	const deepPath = "very/deeply/nested/workspace/directory/structure/components/tool-execution.js";
@@ -117,10 +125,10 @@ test("per-tool smart metrics, colored diff stats, relative paths and tail-preser
 });
 
 test("renders bash displaySummary, OSC 8 file hyperlinks, and duration color tiers", () => {
-	const bashRow = toolRow("bash", { command: "npm --prefix pi-tool-ui test", displaySummary: "运行测试套件" });
+	const bashRow = toolRow("bash", { command: "npm --prefix pi-tool-ui test", displaySummary: "Run test suite" });
 	bashRow.updateResult(result("ok\nok", { durationMs: 6200 }));
 	const bashRaw = bashRow.render(90).join("\n");
-	assert.deepEqual(plain(bashRow.render(90)), ["● bash      运行测试套件  · 2 行 · 6.2s"]);
+	assert.deepEqual(plain(bashRow.render(90)), ["● bash      Run test suite  · 2 lines · 6.2s"]);
 	assert.ok(bashRaw.includes(theme.fg("syntaxFunction", theme.bold("bash    "))), "mutating/executing tools should use warm gold syntaxFunction");
 	assert.ok(bashRaw.includes(theme.fg("warning", "6.2s")), "slow calls (>=5s) should tint duration warning");
 
@@ -173,17 +181,17 @@ test("FFF search results use the compact layout with the original expanded rende
 	const contextOutput = "src/file.ts\n 13- preceding context\n 14: needle\n 15- following context";
 	const found = result(contextOutput + '\n\n[Continue with cursor="fff_c1"]', { details: { totalMatched: 1 } });
 	const cases = [
-		["ffgrep", found, "1 处匹配 · 可翻页"],
-		["ffgrep", result("No matches found\n\n[Invalid regex: bad bracket, used literal match]", { details: { totalMatched: 0 } }), "无匹配 · 正则回退"],
-		["fffind", result("No files found matching pattern"), "无结果"],
-		["fffind", result('src/file.ts\n\n[2 more matches available. cursor="1" to continue]', { details: { totalMatched: 3 } }), "3 个文件 · 可翻页"],
-		["grep", result(contextOutput, { details: { totalMatched: 1 } }), "1 处匹配"],
+		["ffgrep", "ffgrep  ", found, "1 match · more"],
+		["ffgrep", "ffgrep  ", result("No matches found\n\n[Invalid regex: bad bracket, used literal match]", { details: { totalMatched: 0 } }), "no matches · literal fallback"],
+		["fffind", "fffind  ", result("No files found matching pattern"), "no files"],
+		["fffind", "fffind  ", result('src/file.ts\n\n[2 more matches available. cursor="1" to continue]', { details: { totalMatched: 3 } }), "3 files · more"],
+		["grep", "grep    ", result(contextOutput, { details: { totalMatched: 1 } }), "1 match"],
 	];
-	for (const [name, value, summary] of cases) {
+	for (const [name, label, value, summary] of cases) {
 		const args = { pattern: "needle", path: "src" };
 		const row = toolRow(name, args, { definition: renderer(name, () => base) });
 		row.updateResult(value);
-		assert.deepEqual(plain(row.render(100)), [`● ${name.padEnd(8)}  "needle"  src  · ${summary}`]);
+		assert.deepEqual(plain(row.render(100)), [`● ${label}  "needle"  src  · ${summary}`]);
 		assert.ok(!row.render(100).some((line) => line.includes(theme.getBgAnsi("toolSuccessBg"))));
 		row.setExpanded(true);
 		const reference = toolRow(name, args, { definition: base });
@@ -223,12 +231,12 @@ test("pi-web-access and builtin tool_search use transparent compact rows while p
 	ws.markExecutionStarted();
 	ws.updateResult(result("waiting", { details: { phase: "curating", curatorUrl: "http://127.0.0.1:4321", shortcut: "ctrl+shift+w" } }), true);
 	const curating = plain(ws.render(100));
-	assert.match(curating[0], /^· web       "Pi themes" \+2  · 等待确认/);
-	assert.match(curating[1], /http:\/\/127\.0\.0\.1:4321.*ctrl\+shift\+w 重开/);
+	assert.match(curating[0], /^· web       "Pi themes" \+2  · awaiting approval/);
+	assert.match(curating[1], /http:\/\/127\.0\.0\.1:4321.*ctrl\+shift\+w reopen/);
 
 	const wsDone = result("Full web search results", { details: { queryCount: 3, successfulQueries: 3, totalResults: 14, summary: { text: "ok" } }, durationMs: 1800 });
 	ws.updateResult(wsDone);
-	assert.deepEqual(plain(ws.render(100)), ['● web       "Pi themes" +2  · 3/3 组 · 14 来源 · 已摘要 · 1.8s']);
+	assert.deepEqual(plain(ws.render(100)), ['● web       "Pi themes" +2  · 3/3 queries · 14 sources · summarized · 1.8s']);
 	assert.ok(!ws.render(100).some((line) => line.includes(theme.getBgAnsi("toolSuccessBg"))));
 	ws.setExpanded(true);
 	const wsRef = toolRow("web_search", { queries: ["Pi themes", "Pi TUI", "Pi extensions"] }, { definition: base });
@@ -238,22 +246,22 @@ test("pi-web-access and builtin tool_search use transparent compact rows while p
 
 	const fetchRow = toolRow("fetch_content", { url: "https://www.github.com/earendil-works/pi" }, { definition: renderer("fetch_content", () => base) });
 	fetchRow.updateResult(result("page", { details: { urlCount: 1, totalChars: 12400, imageCount: 2, truncated: true }, durationMs: 900 }));
-	assert.deepEqual(plain(fetchRow.render(100)), ["● fetch     github.com/earendil-works/pi  · 12.4k 字 · 2 图 · 截断 · 900ms"]);
+	assert.deepEqual(plain(fetchRow.render(100)), ["● fetch     github.com/earendil-works/pi  · 12.4k chars · 2 imgs · truncated · 900ms"]);
 
 	const getRow = toolRow("get_search_content", { responseId: "abc123456", findText: "renderShell" }, { definition: renderer("get_search_content", () => base) });
 	getRow.updateResult(result("matched", { details: { matchCount: 4, returnedMatches: 4 } }));
-	assert.deepEqual(plain(getRow.render(100)), ['● web_read  "renderShell"  · 4 处匹配']);
+	assert.deepEqual(plain(getRow.render(100)), ['● web_read  "renderShell"  · 4 matches']);
 
 	// source_check and tool_search do not supply custom renderCall/renderResult on base
 	const toolSearchRow = toolRow("tool_search", { query: "calendar" }, { definition: renderer("tool_search", () => ({ name: "tool_search" })) });
 	toolSearchRow.updateResult(result("Loaded 2 tools", { details: { loaded: ["gcal_list", "gcal_create"] }, durationMs: 3 }));
-	assert.deepEqual(plain(toolSearchRow.render(100)), ['● tools     "calendar"  · 加载 2 个工具 · 3ms']);
+	assert.deepEqual(plain(toolSearchRow.render(100)), ['● tools     "calendar"  · loaded 2 · 3ms']);
 	toolSearchRow.setExpanded(true);
 	assert.match(plain(toolSearchRow.render(100)).join("\n"), /Loaded 2 tools/);
 
 	const sourceCheckRow = toolRow("source_check", { claim: "Pi uses OKHSL" }, { definition: renderer("source_check", () => ({ name: "source_check" })) });
 	sourceCheckRow.updateResult(result("Evidence passage"));
-	assert.deepEqual(plain(sourceCheckRow.render(100)), ['● verify    "Pi uses OKHSL"  · 已核查']);
+	assert.deepEqual(plain(sourceCheckRow.render(100)), ['● verify    "Pi uses OKHSL"  · verified']);
 
 	webSource = "npm:other-web-package";
 	assert.equal(renderer("web_search", () => base), base);
@@ -277,7 +285,7 @@ test("animates waiting and running rows with breathing dot, live elapsed time, a
 	const initial = row.render(90);
 	frames.push(plain(initial)[0]);
 	rawLines.push(initial[1]);
-	assert.equal(frames[0], "· bash      sleep 1  · 等待结果");
+	assert.equal(frames[0], "· bash      sleep 1  · waiting");
 
 	// Waiting uses gentle 200ms breathing dots (· -> • -> ● -> •) without width jitter
 	await sleep(680);
@@ -294,20 +302,20 @@ test("animates waiting and running rows with breathing dot, live elapsed time, a
 	try {
 		row.invalidate();
 		const waitingRaw = row.render(90)[1];
-		assert.match(plain([waitingRaw])[0], /等待结果 · 2s$/);
-		assert.ok(waitingRaw.includes(theme.fg("accent", "等待结果")), "waiting state should use unified accent color");
+		assert.match(plain([waitingRaw])[0], /waiting · 2s$/);
+		assert.ok(waitingRaw.includes(theme.fg("accent", "waiting")), "waiting state should use unified accent color");
 		row.markExecutionStarted();
 		const runningRaw = row.render(90)[1];
 		const runningLine = plain([runningRaw])[0];
 		assert.match(runningLine, /^[·•●] bash/);
-		assert.match(runningLine, /运行中$/);
-		assert.ok(runningRaw.includes(theme.fg("accent", "运行中")), "running state should keep unified accent color");
+		assert.match(runningLine, /running$/);
+		assert.ok(runningRaw.includes(theme.fg("accent", "running")), "running state should keep unified accent color");
 		offset += 3100;
 		row.updateResult(result("仍在运行"), true);
 		const liveRaw = row.render(90);
 		const live = plain(liveRaw);
-		assert.match(live[0], /运行中 · 1 行 · 3s$/);
-		assert.ok(liveRaw[1].includes(theme.fg("accent", "运行中")), "partial result running state should keep unified accent color");
+		assert.match(live[0], /running · 1 line · 3s$/);
+		assert.ok(liveRaw[1].includes(theme.fg("accent", "running")), "partial result running state should keep unified accent color");
 		assert.equal(live[1], "└─ 仍在运行");
 	} finally {
 		Date.now = realNow;
@@ -325,7 +333,7 @@ test("animates waiting and running rows with breathing dot, live elapsed time, a
 
 	// Settling stops the animation completely
 	row.updateResult(result("完成输出", { durationMs: 420 }));
-	assert.deepEqual(plain(row.render(90)), ["● bash      sleep 1  · 1 行 · 420ms"]);
+	assert.deepEqual(plain(row.render(90)), ["● bash      sleep 1  · 1 line · 420ms"]);
 	const rendersAfterSettle = renders;
 	await sleep(300);
 	assert.equal(renders, rendersAfterSettle, "animation must stop after settling");
@@ -346,7 +354,7 @@ test("keeps the tool name, error color and real failure at narrow Unicode widths
 	row.updateResult(result("\x1b[32m缺失文件或权限失败\x1b[0m\nstack trace", { isError: true }));
 	const full = row.render(120).join("\n");
 	assert.ok(full.includes(theme.fg("error", "●")), "error row should show red dot");
-	assert.ok(full.includes(theme.fg("error", "缺失文件或权限失败 …")));
+	assert.ok(full.includes(theme.fg("error", "缺失文件或权限失败")));
 	assert.ok(!full.includes("\x1b[32m"), "foreign ANSI formatting reached the compact view");
 	for (const width of [14, 21, 38, 70]) {
 		const lines = row.render(width);
@@ -365,7 +373,7 @@ test("retains the native truncation notice when a read has no preview content", 
 	assert.equal(outcome.details.truncation.firstLineExceedsLimit, true);
 	const row = toolRow("read", { path });
 	row.updateResult(outcome);
-	assert.match(plain(row.render(90))[1], /Line 1 is .*截断/);
+	assert.match(plain(row.render(90))[1], /Line 1 is .*truncated/);
 	row.setExpanded(true);
 	assert.match(plain(row.render(90)).join("\n"), /First line exceeds/);
 });
@@ -380,7 +388,7 @@ test("keeps a full-output link, truncation and shell failures across current and
 		const url = pathToFileURL(fullOutputPath).href;
 		for (const width of [36, 100]) {
 			const line = row.render(width).find((line) => line.includes("最新输出"));
-			assert.match(tui.stripTerminalSequences(line), /截断/);
+			assert.match(tui.stripTerminalSequences(line), /truncated/);
 			assert.ok(line.includes(url));
 			assert.ok(tui.visibleWidth(line) <= width);
 		}
@@ -388,9 +396,10 @@ test("keeps a full-output link, truncation and shell failures across current and
 		const raw = row.render(170).join("\n");
 		assert.ok(raw.includes(url));
 		assert.match(tui.stripTerminalSequences(raw), /exit 7/);
-		assert.match(tui.stripTerminalSequences(raw), /Command exited with code 7 · 原始错误.*截断/);
+		assert.match(tui.stripTerminalSequences(raw), /└─ 原始错误.*truncated/);
+		assert.ok(!tui.stripTerminalSequences(raw).includes("Command exited with code 7"), "exit code must not be duplicated in detail line");
 		row.updateResult(result("tail output", { details: { fullOutputError: "Access denied" } }));
-		assert.match(plain(row.render(100))[1], /保存失败 Access denied/);
+		assert.match(plain(row.render(100))[1], /save failed Access denied/);
 	} finally { tui.setCapabilities(caps); }
 });
 
@@ -411,7 +420,7 @@ test("the actual truncated Bash output file is available from the compact view",
 		row.updateResult(outcome);
 		const line = row.render(110).find((line) => line.includes("output-2010"));
 		assert.ok(line.includes(pathToFileURL(fullOutputPath).href));
-		assert.match(tui.stripTerminalSequences(line), /截断 · 全文/);
+		assert.match(tui.stripTerminalSequences(line), /truncated · full/);
 	} finally { tui.setCapabilities(caps); }
 });
 
@@ -460,13 +469,13 @@ test("codemode collapses clean runs to one breakdown line and surfaces nested or
 	};
 	row.markExecutionStarted();
 	row.updateResult({ content: [], details: { calls: [{ name: "read", args: "{}", status: "running" }] } }, true);
-	assert.deepEqual(plain(row.render(80)), ["· codemode  read  · 1 次 · 正在执行 read"]);
+	assert.deepEqual(plain(row.render(80)), ["· codemode  read  · 1 call · running read"]);
 
 	row.updateResult({ content: [], details: { calls: [{ name: "read", args: '{"path":"src/app.ts"}', status: "running" }] } }, true);
-	assert.deepEqual(plain(row.render(80)), ["· codemode  read  · 1 次 · 正在执行 read", "└─ read  src/app.ts"]);
+	assert.deepEqual(plain(row.render(80)), ["· codemode  read  · 1 call · running read", "└─ read  src/app.ts"]);
 
 	row.updateResult(cleanOutcome);
-	assert.deepEqual(plain(row.render(80)), ["● codemode  read×2, ls, bash  · 4 次 · 140ms"]);
+	assert.deepEqual(plain(row.render(80)), ["● codemode  read×2, ls, bash  · 4 calls · 140ms"]);
 
 	const errorOutcome = {
 		content: [
@@ -479,7 +488,7 @@ test("codemode collapses clean runs to one breakdown line and surfaces nested or
 	row.setExpanded(true);
 	row.setExpanded(false);
 	row.updateResult(errorOutcome);
-	const compactErr = ["● codemode  read  · 1 次 · 1 失败 · 200ms", "└─ read ENOENT: missing.txt"];
+	const compactErr = ["● codemode  read  · 1 call · 1 failed · 200ms", "└─ read ENOENT: missing.txt"];
 	assert.deepEqual(plain(row.render(80)), compactErr);
 	assert.ok(row.render(80)[1].includes(theme.fg("error", "●")), "nested codemode error should show red dot");
 	assert.equal(plain(row.render(14)).length, 2);
@@ -496,7 +505,7 @@ test("codemode collapses clean runs to one breakdown line and surfaces nested or
 
 	row.updateResult({ ...errorOutcome, isError: true, details: { calls: [] }, content: [{ type: "text", text: "Earlier output" },
 		{ type: "text", text: "Script error:\nTypeError: missing value\nstack trace" }] });
-	assert.deepEqual(plain(row.render(80)), ["● codemode  脚本  · 脚本失败 · 200ms", "└─ TypeError: missing value"]);
+	assert.deepEqual(plain(row.render(80)), ["● codemode  script  · script failed · 200ms", "└─ TypeError: missing value"]);
 	assert.ok(row.render(80)[1].includes(theme.fg("error", "●")), "script failure should show red dot");
 });
 
@@ -510,8 +519,8 @@ test("Pi keeps the image renderer and model-compatibility notice", () => {
 			details: { imageUnsupportedByModel: "fixture text-only model" },
 		});
 		row.updateResult(outcome);
-		assert.match(plain(row.render(100))[0], /图片 image\/png/);
-		assert.match(plain(row.render(100))[1], /模型不支持图片/);
+		assert.match(plain(row.render(100))[0], /image image\/png/);
+		assert.match(plain(row.render(100))[1], /model does not support images/);
 		assert.ok(row.render(100).some((line) => line.includes("\x1b_G")));
 		row.setExpanded(true);
 		assert.ok(row.render(100).some((line) => line.includes("\x1b_G")));
@@ -566,7 +575,7 @@ test("native fullscreen hit testing opens adjacent calls independently and follo
 	click("fixture live command");
 	assert.equal(c.expanded, false);
 	c.updateResult(result("流式第一行\n流式最终输出", { durationMs: 320 }));
-	assert.match(frame().join("\n"), /● bash      fixture live command  · 2 行 · 320ms/);
+	assert.match(frame().join("\n"), /● bash      fixture live command  · 2 lines · 320ms/);
 	assert.equal(c.expanded, false);
 
 	renderer.handleViewportInput("\x1b[1;5H");
@@ -588,7 +597,7 @@ test("priority-based metric trimming preserves critical errors, truncation, and 
 		details: { diff: "+ 1 a\n+ 2 b\n+ 3 c\n- 1 x\n- 2 y" },
 		durationMs: 18,
 	}));
-	assert.deepEqual(plain(editRow.render(100)), ["● edit      src/components/editor-panel.ts  · +3 · −2 · 3 处 · 18ms"]);
+	assert.deepEqual(plain(editRow.render(100)), ["● edit      src/components/editor-panel.ts  · +3 · −2 · 3 edits · 18ms"]);
 	const narrowEdit = editRow.render(38);
 	const narrowEditPlain = plain(narrowEdit)[0];
 	assert.match(narrowEditPlain, /\+3 · −2/);
@@ -616,11 +625,11 @@ test("priority-based metric trimming preserves critical errors, truncation, and 
 		details: { totalMatched: 12, truncated: true },
 		durationMs: 125,
 	}));
-	assert.match(plain(fffRow.render(120))[0], /12 处匹配 · 续页 · 近似匹配 · 可翻页 · 截断 · 125ms/);
+	assert.match(plain(fffRow.render(120))[0], /12 matches · next page · fuzzy · more · truncated · 125ms/);
 	const narrowFff = fffRow.render(50);
 	const narrowFffPlain = plain(narrowFff)[0];
-	assert.match(narrowFffPlain, /近似匹配/);
-	assert.match(narrowFffPlain, /截断/);
+	assert.match(narrowFffPlain, /fuzzy/);
+	assert.match(narrowFffPlain, /truncated/);
 	assert.ok(!narrowFffPlain.includes("125ms"), "duration should drop before warning badges");
 	assert.ok(narrowFff.every((line) => tui.visibleWidth(line) <= 50));
 });
@@ -683,16 +692,16 @@ test("surfaces partial failures, curator-fallback details, codemode cost/images/
 	const fetchAllFail = toolRow("fetch_content", { urls: ["https://a.test", "https://b.test", "https://c.test"] }, { definition: renderer("fetch_content", () => base) });
 	fetchAllFail.updateResult(result("failed", { details: { urlCount: 3, successful: 0 } }));
 	const fetchAllFailRaw = fetchAllFail.render(100).join("\n");
-	assert.match(plain(fetchAllFail.render(100))[0], /^● fetch     .* 0\/3 页$/);
+	assert.match(plain(fetchAllFail.render(100))[0], /^● fetch     .* 0\/3 pages$/);
 	assert.ok(fetchAllFailRaw.includes(theme.fg("error", "●")));
-	assert.ok(fetchAllFailRaw.includes(theme.fg("error", "0/3 页")));
+	assert.ok(fetchAllFailRaw.includes(theme.fg("error", "0/3 pages")));
 
 	const fetchPartial = toolRow("fetch_content", { urls: ["https://a.test", "https://b.test", "https://c.test"] }, { definition: renderer("fetch_content", () => base) });
 	fetchPartial.updateResult(result("partial", { details: { urlCount: 3, successful: 1 } }));
 	const fetchPartialRaw = fetchPartial.render(100).join("\n");
-	assert.match(plain(fetchPartial.render(100))[0], /^● fetch     .* 1\/3 页$/);
+	assert.match(plain(fetchPartial.render(100))[0], /^● fetch     .* 1\/3 pages$/);
 	assert.ok(fetchPartialRaw.includes(theme.fg("warning", "●")));
-	assert.ok(fetchPartialRaw.includes(theme.fg("warning", "1/3 页")));
+	assert.ok(fetchPartialRaw.includes(theme.fg("warning", "1/3 pages")));
 
 	// web_search partial failure + curator-fallback details
 	const wsPartial = toolRow("web_search", { queries: ["q1", "q2", "q3"] }, { definition: renderer("web_search", () => base) });
@@ -706,14 +715,14 @@ test("surfaces partial failures, curator-fallback details, codemode cost/images/
 		},
 	}), true);
 	const fallbackLines = plain(wsPartial.render(110));
-	assert.match(fallbackLines[0], /等待确认/);
-	assert.match(fallbackLines[1], /http:\/\/127\.0\.0\.1:4321 \(xdg-open failed\).*30s 后自动提交/);
+	assert.match(fallbackLines[0], /awaiting approval/);
+	assert.match(fallbackLines[1], /http:\/\/127\.0\.0\.1:4321 \(xdg-open failed\).*auto-submit in 30s/);
 
 	wsPartial.updateResult(result("done", { details: { queryCount: 3, successfulQueries: 1, totalResults: 4 } }));
 	const wsPartialRaw = wsPartial.render(100).join("\n");
-	assert.match(plain(wsPartial.render(100))[0], /^● web       .* 1\/3 组 · 4 来源$/);
+	assert.match(plain(wsPartial.render(100))[0], /^● web       .* 1\/3 queries · 4 sources$/);
 	assert.ok(wsPartialRaw.includes(theme.fg("warning", "●")));
-	assert.ok(wsPartialRaw.includes(theme.fg("warning", "1/3 组")));
+	assert.ok(wsPartialRaw.includes(theme.fg("warning", "1/3 queries")));
 
 	// codemode: error + cancelled coexist, cost & image count, leading blank line in script error
 	const cm = toolRow("codemode", { code: "tools.read({});" });
@@ -733,7 +742,7 @@ test("surfaces partial failures, curator-fallback details, codemode cost/images/
 		durationMs: 400,
 	});
 	const cmLine = plain(cm.render(120))[0];
-	assert.match(cmLine, /4 次 · 1 失败 · 2 取消 · 1 图 · \$0\.03 · 400ms/);
+	assert.match(cmLine, /4 calls · 1 failed · 2 cancelled · 1 img · \$0\.03 · 400ms/);
 
 	cm.updateResult({
 		isError: true,
@@ -753,7 +762,7 @@ test("surfaces partial failures, curator-fallback details, codemode cost/images/
 
 test("preserves critical call arguments, bash error command fallback, SKILL.md badges, and explicit limit counts", async () => {
 	// bash switches from displaySummary to raw command when execution fails
-	const bashFail = toolRow("bash", { command: "npm --prefix pi-tool-ui test", displaySummary: "运行测试套件" });
+	const bashFail = toolRow("bash", { command: "npm --prefix pi-tool-ui test", displaySummary: "Run test suite" });
 	bashFail.updateResult(result("AssertionError\n\nCommand exited with code 1", { isError: true }));
 	assert.match(plain(bashFail.render(100))[0], /^● bash      npm --prefix pi-tool-ui test  · exit 1$/);
 	assert.ok(bashFail.render(100)[1].includes(theme.fg("error", "●")));
@@ -766,7 +775,7 @@ test("preserves critical call arguments, bash error command fallback, SKILL.md b
 		const skillRow = toolRow("read", { path: skillPath, offset: 1, limit: 40 });
 		skillRow.updateResult(result("a\nb"));
 		const skillRaw = skillRow.render(100)[1];
-		assert.deepEqual(plain([skillRaw]), ["● read      [skill] orca-cli:1-40  · 2 行"]);
+		assert.deepEqual(plain([skillRaw]), ["● read      [skill] orca-cli:1-40  · 2 lines"]);
 		assert.ok(skillRaw.includes(pathToFileURL(skillPath).href), "SKILL.md badge must link to the original file");
 	} finally {
 		tui.setCapabilities(caps);
@@ -775,15 +784,15 @@ test("preserves critical call arguments, bash error command fallback, SKILL.md b
 	// grep glob + explicit matchLimitReached / resultLimitReached / entryLimitReached
 	const grepRow = toolRow("grep", { pattern: "foo", path: "src", glob: "*.ts" });
 	grepRow.updateResult(result("src/a.ts:1:foo", { details: { matchLimitReached: 100 } }));
-	assert.deepEqual(plain(grepRow.render(100)), ['● grep      "foo"  src (*.ts)  · 1 处匹配 · 上限 100']);
+	assert.deepEqual(plain(grepRow.render(100)), ['● grep      "foo"  src (*.ts)  · 1 match · limit 100']);
 
 	const findRow = toolRow("find", { pattern: "*.ts", path: "." });
 	findRow.updateResult(result("a.ts", { details: { resultLimitReached: 200 } }));
-	assert.deepEqual(plain(findRow.render(100)), ['● find      "*.ts"  · 1 个文件 · 上限 200']);
+	assert.deepEqual(plain(findRow.render(100)), ['● find      "*.ts"  · 1 file · limit 200']);
 
 	const lsRow = toolRow("ls", { path: "." });
 	lsRow.updateResult(result("a.ts", { details: { entryLimitReached: 500 } }));
-	assert.deepEqual(plain(lsRow.render(100)), ["● ls        .  · 1 项 · 上限 500"]);
+	assert.deepEqual(plain(lsRow.render(100)), ["● ls        .  · 1 item · limit 500"]);
 
 	// get_search_content offset
 	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
@@ -795,46 +804,46 @@ test("preserves critical call arguments, bash error command fallback, SKILL.md b
 		definition: renderer("get_search_content", () => ({ name: "get_search_content" })),
 	});
 	gscRow.updateResult(result("chunk", { details: { contentLength: 2000 } }));
-	assert.deepEqual(plain(gscRow.render(100)), ["● web_read  example.com/guide @4000  · 2.0k 字"]);
+	assert.deepEqual(plain(gscRow.render(100)), ["● web_read  example.com/guide @4000  · 2.0k chars"]);
 
-	// Invalid non-string arguments show [无效参数] in error color
+	// Invalid non-string arguments show [invalid arg] in error color
 	const badRead = toolRow("read", { path: 12345 });
 	badRead.updateResult(result("invalid path", { isError: true }));
-	assert.ok(badRead.render(100).join("\n").includes(theme.fg("error", "[无效参数]")));
+	assert.ok(badRead.render(100).join("\n").includes(theme.fg("error", "[invalid arg]")));
 
 	const badBash = toolRow("bash", { command: { bad: true } });
 	badBash.updateResult(result("invalid command", { isError: true }));
-	assert.ok(badBash.render(100).join("\n").includes(theme.fg("error", "[无效参数]")));
+	assert.ok(badBash.render(100).join("\n").includes(theme.fg("error", "[invalid arg]")));
 });
 
 test("shows streaming argument progress, multi-line shell formatting, and Pi 1.7.0 codemode models.* recognition", () => {
-	// write streaming args: live line count grows while !argsComplete, then switches to 等待结果 once complete
+	// write streaming args: live line count grows while !argsComplete, then switches to waiting once complete
 	const writeRow = toolRow("write", { path: "src/gen.ts", content: "line1\nline2" });
-	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · 生成中 · 2 行"]);
+	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · generating · 2 lines"]);
 	writeRow.updateArgs({ path: "src/gen.ts", content: "line1\nline2\nline3\nline4" });
-	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · 生成中 · 4 行"]);
+	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · generating · 4 lines"]);
 	writeRow.setArgsComplete();
-	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · 等待结果"]);
+	assert.deepEqual(plain(writeRow.render(90)), ["· write     src/gen.ts  · waiting"]);
 
 	// edit streaming args: live block count while !argsComplete
 	const editRow = toolRow("edit", { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] });
-	assert.deepEqual(plain(editRow.render(90)), ["· edit      src/app.ts  · 生成中 · 2 处"]);
+	assert.deepEqual(plain(editRow.render(90)), ["· edit      src/app.ts  · generating · 2 edits"]);
 
 	// codemode streaming args + Pi 1.7.0 models.generateImages() recognition
 	const cmRow = toolRow("codemode", { code: "const imgs = await models.generateImages({ prompt: 'cat' });\nconsole.log(imgs.length);\nreturn imgs;" });
-	assert.deepEqual(plain(cmRow.render(100)), ["· codemode  models.generateImages  · 生成中 · 3 行"]);
+	assert.deepEqual(plain(cmRow.render(100)), ["· codemode  models.generateImages  · generating · 3 lines"]);
 
-	// Multi-line shell command shows first line + (+N 行) instead of smearing commands together
+	// Multi-line shell command shows first line + (+N lines) instead of smearing commands together
 	const multiBash = toolRow("bash", { command: "git status\nnpm test\ngit diff --stat" });
 	multiBash.updateResult(result("clean", { durationMs: 40 }));
-	assert.deepEqual(plain(multiBash.render(90)), ["● bash      git status (+2 行)  · 1 行 · 40ms"]);
+	assert.deepEqual(plain(multiBash.render(90)), ["● bash      git status (+2 lines)  · 1 line · 40ms"]);
 
-	// Multi-line shell with displaySummary keeps summary on success, shows first line + (+N 行) on error
-	const multiSummary = toolRow("bash", { command: "git status\nnpm test", displaySummary: "检查并测试" });
+	// Multi-line shell with displaySummary keeps summary on success, shows first line + (+1 line) on error
+	const multiSummary = toolRow("bash", { command: "git status\nnpm test", displaySummary: "Check and test" });
 	multiSummary.updateResult(result("ok"));
-	assert.deepEqual(plain(multiSummary.render(90)), ["● bash      检查并测试  · 1 行"]);
+	assert.deepEqual(plain(multiSummary.render(90)), ["● bash      Check and test  · 1 line"]);
 	multiSummary.updateResult(result("failed\n\nCommand exited with code 2", { isError: true }));
-	assert.deepEqual(plain(multiSummary.render(90)), ["● bash      git status (+1 行)  · exit 2", "└─ Command exited with code 2 · failed"]);
+	assert.deepEqual(plain(multiSummary.render(90)), ["● bash      git status (+1 line)  · exit 2", "└─ failed"]);
 });
 
 test("highlights single-line shell commands, shows edit firstChangedLine + wide split diff, and styles generic MCP tools", async () => {
@@ -842,7 +851,7 @@ test("highlights single-line shell commands, shows edit firstChangedLine + wide 
 	const shellRow = toolRow("bash", { command: 'git diff --stat | rg "needle" && echo $HOME' });
 	shellRow.updateResult(result("ok", { durationMs: 25 }));
 	const shellRaw = shellRow.render(100)[1];
-	assert.deepEqual(plain([shellRaw]), ['● bash      git diff --stat | rg "needle" && echo $HOME  · 1 行 · 25ms']);
+	assert.deepEqual(plain([shellRaw]), ['● bash      git diff --stat | rg "needle" && echo $HOME  · 1 line · 25ms']);
 	assert.ok(shellRaw.includes(theme.fg("text", "git")), "command name should use text color");
 	assert.ok(shellRaw.includes(theme.fg("muted", "--stat")), "flags should use muted color");
 	assert.ok(shellRaw.includes(theme.fg("accent", "|")), "pipe operator should use accent color");
@@ -907,7 +916,7 @@ test("highlights single-line shell commands, shows edit firstChangedLine + wide 
 	});
 	mcpRow.updateResult(result("Issue #1\nIssue #2", { durationMs: 310 }));
 	const mcpCollapsed = mcpRow.render(100);
-	assert.deepEqual(plain(mcpCollapsed), ['● github:list_issues  repo="pi-tool-ui" +1  · 2 行 · 310ms']);
+	assert.deepEqual(plain(mcpCollapsed), ['● github:list_issues  repo="pi-tool-ui" +1  · 2 lines · 310ms']);
 	assert.ok(!mcpCollapsed.join("\n").includes(theme.getBgAnsi("toolSuccessBg")), "generic MCP row should stay transparent when collapsed");
 	mcpRow.setExpanded(true);
 	assert.match(plain(mcpRow.render(100)).join("\n"), /Issue #1[\s\S]*Issue #2/);
@@ -918,4 +927,224 @@ test("highlights single-line shell commands, shows edit firstChangedLine + wide 
 		renderResult: () => new tui.Text("CUSTOM OUT", 0, 0),
 	};
 	assert.equal(renderer("mcp__custom__widget", () => customMcpBase), customMcpBase, "custom-rendered MCP tool must pass through by reference");
+});
+
+test("split-diff preserves right-side line numbers, similarity alignment, lossless wrapping, context tails, and render caching", async () => {
+	// 1. Insertion shifts right-side context line numbers (both via details.patch and details.diff fallback)
+	const insertedDiff = [" 1 alpha", "+2 added", " 2 keep", " 3 end"].join("\n");
+	const insertedPatch = [
+		"--- a.ts",
+		"+++ a.ts",
+		"@@ -1,3 +1,4 @@",
+		" alpha",
+		"+added",
+		" keep",
+		" end",
+	].join("\n");
+	for (const details of [{ diff: insertedDiff, patch: insertedPatch, firstChangedLine: 2 }, { diff: insertedDiff, firstChangedLine: 2 }]) {
+		const row = toolRow("edit", { path: "a.ts", edits: [{ oldText: "alpha", newText: "alpha\nadded" }] });
+		row.updateResult(result("ok", { details }));
+		row.setExpanded(true);
+		const lines = plain(row.render(110));
+		const keepLine = lines.find((line) => line.includes("keep"));
+		const endLine = lines.find((line) => line.includes("end"));
+		assert.match(keepLine ?? "", /^2\s+keep\s+│\s+3\s+keep$/, details.patch ? "patch keep line numbers" : "diff fallback keep line numbers");
+		assert.match(endLine ?? "", /^3\s+end\s+│\s+4\s+end$/, details.patch ? "patch end line numbers" : "diff fallback end line numbers");
+	}
+
+	// 2. Leading insertion inside a hunk aligns similar lines instead of pairing old[0] with inserted log()
+	const alignDiff = [
+		" 1 start();",
+		"-2 setColor(old);",
+		"-3 size(old);",
+		"+2 log();",
+		"+3 setColor(new);",
+		"+4 size(new);",
+		" 4 done();",
+	].join("\n");
+	const alignRow = toolRow("edit", { path: "paint.ts", edits: [{ oldText: "setColor(old);\nsize(old);", newText: "log();\nsetColor(new);\nsize(new);" }] });
+	alignRow.updateResult(result("ok", { details: { diff: alignDiff, firstChangedLine: 2 } }));
+	alignRow.setExpanded(true);
+	const alignRaw = alignRow.render(116);
+	const alignPlain = alignRaw.map((l) => tui.stripTerminalSequences(l));
+	assert.ok(alignPlain.some((l) => !l.includes("setColor(old)") && l.includes("│") && l.includes("+ log();")), alignPlain.join("\n"));
+	assert.ok(alignPlain.some((l) => l.includes("setColor(old);") && l.includes("│") && l.includes("setColor(new);")), alignPlain.join("\n"));
+	assert.ok(alignPlain.some((l) => l.includes("size(old);") && l.includes("│") && l.includes("size(new);")), alignPlain.join("\n"));
+	assert.ok(alignPlain.some((l) => /\b4\s+done\(\);.*│.*\b5\s+done\(\);/.test(l)), alignPlain.join("\n"));
+	assert.ok(alignRaw.join("\n").includes(theme.inverse("old")) && alignRaw.join("\n").includes(theme.inverse("new")));
+
+	// 3. Lossless wrapping of 265-char ASCII line and long context line tail preservation
+	const ascii265 = "abcdefghijklmnopqrstuvwxyz".repeat(12).slice(0, 265);
+	const longContext = "const contextPrefix = " + "'x'".repeat(22) + " + 'CONTEXT-TAIL-MARKER';";
+	const wrapDiff = [` 1 ${longContext}`, `-2 ${ascii265}`, `+2 ${ascii265}Z`].join("\n");
+	const wrapRow = toolRow("edit", { path: "wide.ts", edits: [{ oldText: ascii265, newText: ascii265 + "Z" }] });
+	wrapRow.updateResult(result("ok", { details: { diff: wrapDiff, firstChangedLine: 2 } }));
+	wrapRow.setExpanded(true);
+	const wrappedRaw = wrapRow.render(100);
+	assert.ok(wrappedRaw.every((line) => tui.visibleWidth(line) <= 100), "all wrapped rows must fit within 100 cols");
+	const wrappedPlain = wrappedRaw.map((line) => tui.stripTerminalSequences(line));
+	assert.ok(wrappedPlain.join("\n").includes("CONTEXT-TAIL-MARKER"), "long context line must wrap instead of clipping tail");
+	// Reconstruct removed line content across wrapped rows and verify zero characters lost
+	const headerIdx = wrappedPlain.findIndex((l) => l.includes("edit wide.ts"));
+	const bodyLines = wrappedPlain.slice(headerIdx + 2, -1);
+	const removedStart = bodyLines.findIndex((l) => l.includes("− abcdef"));
+	const addedStart = bodyLines.findIndex((l) => l.includes("+ abcdef"));
+	assert.ok(removedStart >= 0 && addedStart > removedStart, bodyLines.join("\n"));
+	const reconstructed = bodyLines
+		.slice(removedStart, addedStart)
+		.map((l) => l.slice(l.indexOf("−") >= 0 ? l.indexOf("−") + 2 : bodyLines[removedStart].indexOf("−") + 2).trimEnd())
+		.join("");
+	assert.equal(reconstructed, ascii265, "wrapped 265-char line must roundtrip with zero dropped characters");
+
+	// 4. Caching avoids recomputing word-level inverse diffs on repeated identical-width renders
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [{ name: "edit", sourceInfo: { path: "builtin:edit" } }];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	const [renderer] = loaded.extensions[0].toolRenderers;
+	const base = {
+		renderCall: () => new tui.Text("EDIT CALL", 0, 0),
+		renderResult: () => new tui.Text("EDIT RESULT", 0, 0),
+	};
+	const decorated = renderer("edit", () => base);
+	let inverseCalls = 0;
+	const themeProbe = new Proxy(theme, {
+		get(target, key) {
+			if (key === "inverse") {
+				return (s) => {
+					inverseCalls++;
+					return target.inverse(s);
+				};
+			}
+			return Reflect.get(target, key, target);
+		},
+	});
+	const bigDiff = Array.from({ length: 60 }, (_, i) => `-${i + 1} case ${i} old value`)
+		.concat(Array.from({ length: 60 }, (_, i) => `+${i + 1} case ${i} new value`))
+		.join("\n");
+	const ctx = { cwd: paths.cwd, state: {}, args: { path: "big.ts" }, isPartial: false, expanded: true, isError: false, outputPad: 2, invalidate() {} };
+	decorated.renderCall(ctx.args, themeProbe, ctx);
+	const expanded = decorated.renderResult(result("ok", { details: { diff: bigDiff, firstChangedLine: 1 } }), { expanded: true, isPartial: false }, themeProbe, ctx);
+	expanded.render(120);
+	const firstRenderInverseCalls = inverseCalls;
+	assert.ok(firstRenderInverseCalls > 0);
+	expanded.render(120);
+	assert.equal(inverseCalls, firstRenderInverseCalls, "repeated render at same width must hit cache with 0 inverse calls");
+	// Resizing reuses precomputed word diffs without recomputing theme.inverse
+	expanded.render(132);
+	assert.equal(inverseCalls, firstRenderInverseCalls, "resizing wide split diff must reuse prepared word diffs");
+	// Non-self edit narrow fallback (<100) preserves native toolSuccessBg box
+	const narrowFallback = expanded.render(88);
+	const bgAnsi = theme.getBgAnsi("toolSuccessBg");
+	if (bgAnsi) {
+		assert.ok(narrowFallback.some((line) => line.includes(bgAnsi)), "non-self edit narrow fallback should preserve Box background");
+	}
+});
+
+test("accurately summarizes shell errors, grep context matches, read whitespace/pagination, web failures, bilingual EN/ZH UI, and shell # fragments", async () => {
+	// 1. Shell error extracts real assertion failure and avoids repeating exit status (English default)
+	const testFail = toolRow("bash", { command: "npm test" });
+	testFail.updateResult(result("Error: Expected 2, received 3\nSee the test log for details\nCommand exited with code 1", { isError: true, durationMs: 25 }));
+	assert.deepEqual(plain(testFail.render(100)), [
+		"● bash      npm test  · exit 1 · 25ms",
+		"└─ Error: Expected 2, received 3",
+	]);
+
+	// Timeout and abort surface clearly in header
+	const timedOut = toolRow("bash", { command: "sleep 60", timeout: 5 });
+	timedOut.updateResult(result("Command timed out after 5s", { isError: true }));
+	assert.match(plain(timedOut.render(100))[0], /timeout 5s/);
+	const aborted = toolRow("bash", { command: "sleep 60" });
+	aborted.updateResult(result("Command aborted", { isError: true }));
+	assert.match(plain(aborted.render(100))[0], /aborted/);
+
+	// 2. Built-in grep excludes context lines and -- hunk separators from match count
+	const grepCtx = toolRow("grep", { pattern: "needle", context: 1 });
+	grepCtx.updateResult(result("sample.md-4- before\nsample.md:5: needle\nsample.md-6- after\n--\nother.md-9- ctx\nother.md:10: needle", { durationMs: 25 }));
+	assert.deepEqual(plain(grepCtx.render(100)), ['● grep      "needle"  · 2 matches · 25ms']);
+
+	// 3. read distinguishes whitespace-only files from truly empty files, and strips pagination footers
+	const wsRead = toolRow("read", { path: "notes.md" });
+	wsRead.updateResult(result("\n\n", { durationMs: 25 }));
+	assert.deepEqual(plain(wsRead.render(100)), ["● read      notes.md  · 2 blank lines · 25ms"]);
+
+	const emptyRead = toolRow("read", { path: "empty.md" });
+	emptyRead.updateResult(result("", { durationMs: 10 }));
+	assert.deepEqual(plain(emptyRead.render(100)), ["● read      empty.md  · empty file · 10ms"]);
+
+	const pagedRead = toolRow("read", { path: "LICENSE", offset: 1, limit: 1 });
+	pagedRead.updateResult(result("MIT License\n\n[20 more lines in file. Use offset=2 to continue.]"));
+	assert.deepEqual(plain(pagedRead.render(100)), ["● read      LICENSE:1-1  · 1 line · more"]);
+
+	const showingRead = toolRow("read", { path: "big.txt", offset: 1, limit: 2 });
+	showingRead.updateResult(result("line 1\nline 2\n\n[Showing lines 1-2 of 40 (50KB limit). Use offset=3 to continue.]"));
+	assert.deepEqual(plain(showingRead.render(100)), ["● read      big.txt:1-2  · 2 lines · 40 total"]);
+
+	// 4. fetch_content missing successful count does not falsely report 0/2; failures skip ## Fetched URLs heading
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [
+		{ name: "fetch_content", sourceInfo: { source: "npm:pi-web-access@0.48.0" } },
+	];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	const [renderer] = loaded.extensions[0].toolRenderers;
+	const webBase = {
+		renderCall: () => new tui.Text("WEB", 0, 0),
+		renderResult: (v) => new tui.Text(v.content[0].text, 0, 0),
+	};
+
+	const missingCount = toolRow("fetch_content", { urls: ["https://a.example", "https://b.example"] }, { definition: renderer("fetch_content", () => webBase) });
+	missingCount.updateResult(result("done", { details: { urlCount: 2 }, durationMs: 25 }));
+	const missingRaw = missingCount.render(100).join("\n");
+	assert.deepEqual(plain(missingCount.render(100)), ["● fetch     a.example +1  · 2 pages · 25ms"]);
+	assert.ok(missingRaw.includes(theme.fg("success", "●")), "missing successful count should not paint error dot");
+
+	const allFailMd = toolRow("fetch_content", { urls: ["https://a.example", "https://b.example"] }, { definition: renderer("fetch_content", () => webBase) });
+	allFailMd.updateResult(result("## Fetched URLs\n\n- https://a.example: Error - HTTP 403 Forbidden\n- https://b.example: Error - Timed out", {
+		details: { urlCount: 2, successful: 0 },
+		durationMs: 25,
+	}));
+	assert.deepEqual(plain(allFailMd.render(100)), [
+		"● fetch     a.example +1  · 0/2 pages · 25ms",
+		"└─ https://a.example: Error - HTTP 403 Forbidden",
+	]);
+
+	// 5. Shell syntax highlighting preserves mid-word # fragments (URLs) while dimming real comments
+	const urlHashRow = toolRow("bash", { command: "curl https://example.com#section # note" });
+	urlHashRow.updateResult(result("ok"));
+	const urlHashRaw = urlHashRow.render(100)[1];
+	assert.ok(urlHashRaw.includes(theme.fg("toolOutput", "https://example.com#section")), "mid-word # must stay part of token");
+	assert.ok(urlHashRaw.includes(theme.fg("dim", "# note")), "token-leading # must still highlight as comment");
+
+	// 6. PI_TOOL_UI_LANG=zh switches to 8-col Chinese action labels & Chinese summaries; PI_TOOL_UI_LABELS=raw keeps English tool aliases
+	const prevLang = process.env.PI_TOOL_UI_LANG;
+	const prevLabels = process.env.PI_TOOL_UI_LABELS;
+	process.env.PI_TOOL_UI_LANG = "zh";
+	delete process.env.PI_TOOL_UI_LABELS;
+	try {
+		const zhFind = toolRow("find", { pattern: "*.ts", path: "." });
+		zhFind.updateResult(result("a.ts\nb.ts"));
+		assert.deepEqual(plain(zhFind.render(90)), ['● 搜索文件  "*.ts"  · 找到 2 个文件']);
+
+		const zhRead = toolRow("read", { path: "LICENSE", offset: 1, limit: 1 });
+		zhRead.updateResult(result("MIT\n\n[20 more lines in file. Use offset=2 to continue.]"));
+		assert.deepEqual(plain(zhRead.render(90)), ["● 读取文件  LICENSE:1-1  · 1 行 · 可续读"]);
+
+		const zhFail = toolRow("bash", { command: "npm test" });
+		zhFail.updateResult(result("Error: Expected 2, received 3\nSee the test log for details\nCommand exited with code 1", { isError: true, durationMs: 25 }));
+		assert.deepEqual(plain(zhFail.render(90)), [
+			"● 运行命令  npm test  · 退出 1 · 25ms",
+			"└─ Error: Expected 2, received 3",
+		]);
+
+		process.env.PI_TOOL_UI_LABELS = "raw";
+		const zhRawBash = toolRow("bash", { command: "echo hi" });
+		zhRawBash.updateResult(result("hi"));
+		assert.deepEqual(plain(zhRawBash.render(90)), ["● bash      echo hi  · 1 行"]);
+	} finally {
+		if (prevLang === undefined) delete process.env.PI_TOOL_UI_LANG;
+		else process.env.PI_TOOL_UI_LANG = prevLang;
+		if (prevLabels === undefined) delete process.env.PI_TOOL_UI_LABELS;
+		else process.env.PI_TOOL_UI_LABELS = prevLabels;
+	}
 });
