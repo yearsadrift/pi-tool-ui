@@ -48,8 +48,10 @@ function parseDiffLine(line: string): ParsedLine | undefined {
 	};
 }
 
+const wordSegments = new Intl.Segmenter("en", { granularity: "word" });
+
 function tokenizeWords(text: string): string[] {
-	return text.match(/\s+|[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g) ?? [];
+	return Array.from(wordSegments.segment(text), ({ segment }) => segment);
 }
 
 function lineSimilarity(a: string, b: string): number {

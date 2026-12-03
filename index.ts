@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	formatReadLineRange,
@@ -358,6 +358,15 @@ function isInvalidStringArg(value: unknown): boolean {
 
 function isLinkablePath(raw: string): boolean {
 	return Boolean(raw) && !/[*?[\]{}]/.test(raw);
+}
+
+function normalizeReadPath(rawPath: string): string {
+	const path = rawPath.replace(/^@/, "");
+	if (path === "~") return homedir();
+	if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+		return join(homedir(), path.slice(2));
+	}
+	return path;
 }
 
 function buildFileLink(rawPath: string, cwd: string): string | undefined {
@@ -978,7 +987,8 @@ function renderSubject(
 
 	const rawPathArg = args?.file_path ?? args?.path;
 	const invalidPath = isInvalidStringArg(rawPathArg);
-	const rawPath = oneLine(rawPathArg);
+	const inputPath = oneLine(rawPathArg);
+	const rawPath = name === "read" ? normalizeReadPath(inputPath) : inputPath;
 	const displayPath = shortenPath(rawPath, cwd);
 	const fileLink = buildFileLink(rawPath, cwd);
 
@@ -1310,6 +1320,8 @@ function buildToolLines(
 	const contentLines = rawLines.filter((l, idx) => {
 		const trimmed = l.trim();
 		if (!trimmed) return false;
+		if (name === "ls" && details?.entryLimitReached && idx === rawLines.length - 1 && rawLines[idx - 1] === "" &&
+			trimmed.startsWith(`[${details.entryLimitReached} entries limit reached.`)) return false;
 		if (idx >= rawLines.length - 3 && (shellFooterPattern.test(trimmed) || genericFooterPattern.test(trimmed))) {
 			return false;
 		}

@@ -32,6 +32,43 @@ function toolRow(name, args, { ui = { requestRender() {} }, definition = decorat
 	return new api.ToolExecutionComponent(name, id, args, { showImages }, definition, ui, paths.cwd);
 }
 
+async function executeRow(name, args) {
+	const ctx = session.extensionRunner.createToolContext(name);
+	const result = await session.getToolDefinition(name).execute(name, args, undefined, undefined, ctx);
+	const row = toolRow(name, args);
+	row.updateResult(result);
+	return row;
+}
+
+test("native ls excludes the limit notice from its entry count", async () => {
+	const row = await executeRow("ls", { path: ".", limit: 1 });
+	assert.match(plain(row.render(100))[0], / · 1 item · limit 1$/);
+});
+
+test("native read links an @ reference to the file it opened", async (t) => {
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+	for (const [arg, name] of [["@ref.txt", "ref.txt"], ["@@ref.txt", "@ref.txt"]]) {
+		await writeFile(join(paths.cwd, name), "linked file\n");
+		const row = await executeRow("read", { path: arg });
+		const output = row.render(100).join("\n");
+		assert.ok(output.includes(pathToFileURL(join(paths.cwd, name)).href));
+	}
+});
+
+test("wide edit highlighting keeps the original emoji intact on the terminal", async () => {
+	const path = "emoji.txt";
+	const oldText = "hello 😀 👩‍💻";
+	const newText = "hello 🙂 👩‍🔬";
+	await writeFile(join(paths.cwd, path), oldText);
+	const row = await executeRow("edit", { path, edits: [{ oldText, newText }] });
+	row.setExpanded(true);
+	const output = row.render(110).join("\n");
+	assert.equal(Buffer.from(output).toString("utf8"), output);
+	for (const emoji of ["😀", "🙂", "👩‍💻", "👩‍🔬"]) assert.ok(output.includes(emoji));
+});
+
 test("built-ins use transparent self-framed single-line layout when settled and drop background slabs", () => {
 	const bgToken = theme.getBgAnsi("toolSuccessBg");
 	const labelOf = (name) => name === "powershell" ? "pwsh" : name;
