@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
@@ -1227,4 +1228,148 @@ test("accurately summarizes shell errors, grep context matches, read whitespace/
 		if (prevLabels === undefined) delete process.env.PI_TOOL_UI_LABELS;
 		else process.env.PI_TOOL_UI_LABELS = prevLabels;
 	}
+});
+
+test("regression: split-diff handles -- / ++ lines in unified patches and closes wrapped inverse SGR", async (t) => {
+	const inverse = (token) => `\x1b[7m${token}\x1b[27m`;
+	t.mock.method(api.Theme.prototype, "inverse", inverse);
+	const { generateEditDiff } = await importPi("core/tools/edit-diff.js");
+
+	// 1. Removed "-- " and added "++ " lines inside a unified patch hunk must not infinite-loop or drop content
+	const base = "SELECT 1;\n-- old sql comment\nSELECT 2;\n";
+	const next = "SELECT 1;\n++ new prefix line\nSELECT 2;\n";
+	const editDiff = generateEditDiff("query.sql", base, next, [{ matchIndex: 10, matchLength: 18, newText: "++ new prefix line" }]);
+	assert.ok(editDiff.patch.includes("--- old sql comment"), "patch must contain --- line inside hunk");
+	assert.ok(editDiff.patch.includes("+++ new prefix line"), "patch must contain +++ line inside hunk");
+
+	const sqlRow = toolRow("edit", { path: "query.sql", edits: [{ oldText: "-- old sql comment", newText: "++ new prefix line" }] });
+	sqlRow.updateResult(result("ok", { details: editDiff }));
+	sqlRow.setExpanded(true);
+	const sqlPlain = plain(sqlRow.render(110));
+	assert.ok(sqlPlain.some((line) => line.includes("2 − -- old sql comment") && line.includes("│") && line.includes("2 + ++ new prefix line")), sqlPlain.join("\n"));
+	assert.ok(sqlPlain.some((line) => /^3\s+SELECT 2;\s+│\s+3\s+SELECT 2;$/.test(line)), sqlPlain.join("\n"));
+
+	// 2. Wrapped inverse word-diff lines must close inverse/foreground SGR before right padding and margin
+	const longOld = 'const payload = "' + "A".repeat(120) + '";';
+	const longNew = 'const payload = "' + "B".repeat(120) + '";';
+	const wrapRow = toolRow("edit", { path: "wrap.ts" });
+	wrapRow.updateResult(result("ok", { details: { diff: `-1 ${longOld}\n+1 ${longNew}`, firstChangedLine: 1 } }));
+	wrapRow.setExpanded(true);
+	const wrappedLines = wrapRow.render(100);
+	assert.ok(wrappedLines.some((line) => line.includes("\x1b[7m")), "expected inverse highlight in wrapped diff");
+	for (const line of wrappedLines) {
+		const lastOpen = line.lastIndexOf("\x1b[7m");
+		if (lastOpen === -1) continue;
+		const closedAt = Math.max(line.lastIndexOf("\x1b[27m"), line.lastIndexOf("\x1b[27;39m"), line.lastIndexOf("\x1b[0m"));
+		assert.ok(closedAt > lastOpen, `wrapped diff line leaked open inverse SGR: ${JSON.stringify(line)}`);
+		assert.ok(tui.visibleWidth(line) <= 100);
+	}
+});
+
+test("regression: find/grep footers, bash shellExit timeout, normalized tool links, duration/cost rounding, and single-URL fetch failure", async (t) => {
+	// 1. Native find limit notice must not inflate file count; empty byte-truncated preview must not count notice
+	const nativeFind = api.createFindTool(paths.cwd, {
+		operations: {
+			exists: async () => true,
+			glob: async () => ["a.ts", "b.ts", "c.ts", "d.ts"],
+		},
+	});
+	const findOutcome = await nativeFind.execute("find-limit", { path: ".", pattern: "*.ts", limit: 3 });
+	assert.equal(findOutcome.details.resultLimitReached, 3);
+	const nativeFindRow = toolRow("find", { path: ".", pattern: "*.ts", limit: 3 });
+	nativeFindRow.updateResult(findOutcome);
+	assert.deepEqual(plain(nativeFindRow.render(100)), ['● find      "*.ts"  · 3 files · limit 3']);
+
+	const fdFindLimit = toolRow("find", { pattern: "*.ts", limit: 3 });
+	fdFindLimit.updateResult(result("a.ts\nb.ts\nc.ts\n\n[3 results limit reached. Use limit=6 for more, or refine pattern]", {
+		details: { resultLimitReached: 3 },
+	}));
+	assert.deepEqual(plain(fdFindLimit.render(100)), ['● find      "*.ts"  · 3 files · limit 3']);
+
+	const findByteEmpty = toolRow("find", { pattern: "*.ts" });
+	findByteEmpty.updateResult(result("\n\n[50KB limit reached]", {
+		details: { truncation: { truncated: true, content: "", totalLines: 1, outputLines: 0 } },
+	}));
+	assert.deepEqual(plain(findByteEmpty.render(100)), ['● find      "*.ts"  · no files · truncated']);
+
+	const grepByteEmpty = toolRow("grep", { pattern: "needle" });
+	grepByteEmpty.updateResult(result("\n\n[50KB limit reached]", {
+		details: { truncation: { truncated: true, content: "", totalLines: 1, outputLines: 0 } },
+	}));
+	assert.deepEqual(plain(grepByteEmpty.render(100)), ['● grep      "needle"  · no matches · truncated']);
+
+	// 2. Bash timeout with background-process shellExit note keeps concise header metric and surfaces note on branch
+	const bgTimeout = toolRow("bash", { command: "sleep 1 & echo hi", timeout: 5 });
+	bgTimeout.updateResult(result(
+		"hi\n\nCommand timed out after 5 seconds. The shell exited with code 0 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+		{ isError: true },
+	));
+	const bgLines100 = plain(bgTimeout.render(100));
+	assert.equal(bgLines100[0], "● bash      sleep 1 & echo hi · 5s  · timeout 5 seconds");
+	assert.match(bgLines100[1] ?? "", /^└─ The shell exited with code 0 after 0\.1 seconds, but background processes/);
+	assert.deepEqual(plain(bgTimeout.render(220)), [
+		"● bash      sleep 1 & echo hi · 5s  · timeout 5 seconds",
+		"└─ The shell exited with code 0 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+	]);
+
+	// High-signal error before background timeout still takes precedence on branch line
+	const errBgTimeout = toolRow("bash", { command: "node server.js", timeout: 5 });
+	errBgTimeout.updateResult(result(
+		"Error: listen EADDRINUSE\n\nCommand timed out after 5 seconds. The shell exited with code 1 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+		{ isError: true },
+	));
+	assert.deepEqual(plain(errBgTimeout.render(100)), [
+		"● bash      node server.js · 5s  · timeout 5 seconds",
+		"└─ Error: listen EADDRINUSE",
+	]);
+
+	// 3. Normalized OSC 8 links for edit/write/read (tilde, @ prefix, bracketed route) and ..-prefixed filename in cwd
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+
+	const editTilde = toolRow("edit", { path: "~/notes.txt" });
+	editTilde.updateResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }));
+	assert.ok(editTilde.render(100).join("\n").includes(pathToFileURL(join(homedir(), "notes.txt")).href), "edit ~/ path must expand home in OSC 8 link");
+
+	const editAt = toolRow("edit", { path: "@src/app.ts" });
+	editAt.updateResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }));
+	assert.ok(editAt.render(100).join("\n").includes(pathToFileURL(join(paths.cwd, "src/app.ts")).href), "edit @ path must strip @ in OSC 8 link");
+
+	const bracketRead = toolRow("read", { path: "app/users/[id]/page.tsx" });
+	bracketRead.updateResult(result("export default function Page() {}"));
+	assert.ok(bracketRead.render(100).join("\n").includes(pathToFileURL(join(paths.cwd, "app/users/[id]/page.tsx")).href), "bracketed route path must keep OSC 8 link");
+
+	const dotDotFile = toolRow("read", { path: join(paths.cwd, "..env") });
+	dotDotFile.updateResult(result("KEY=1"));
+	assert.deepEqual(plain(dotDotFile.render(100)), ["● read      ..env  · 1 line"]);
+
+	// 4. Duration rounding boundaries and tiny positive codemode cost
+	for (const [ms, expected] of [[999.6, "1.0s"], [59_960, "1m0s"], [119_600, "2m0s"]]) {
+		const row = toolRow("bash", { command: "echo ok" });
+		row.updateResult(result("ok", { durationMs: ms }));
+		assert.match(plain(row.render(100))[0], new RegExp(`· ${expected}$`), `durationMs=${ms}`);
+	}
+
+	const tinyCost = toolRow("codemode", { code: "models.fast()" });
+	tinyCost.updateResult(result("ok", { details: { calls: [{ name: "models.fast", status: "ok", cost: 0.00001 }] } }));
+	assert.deepEqual(plain(tinyCost.render(100)), ["● codemode  models.fast  · 1 call · <$0.0001"]);
+
+	// 5. Single-URL fetch_content failure (urlCount: 1, successful: 0) shows error dot and failure reason
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [{ name: "fetch_content", sourceInfo: { source: "npm:pi-web-access@0.48.0" } }];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	const [renderer] = loaded.extensions[0].toolRenderers;
+	const webBase = { renderCall: () => new tui.Text("WEB", 0, 0), renderResult: (v) => new tui.Text(v.content[0].text, 0, 0) };
+	const singleFetchFail = toolRow("fetch_content", { url: "https://fail.example" }, { definition: renderer("fetch_content", () => webBase) });
+	singleFetchFail.updateResult(result("## Fetch Failed\n\n- https://fail.example: HTTP 502 Bad Gateway", {
+		details: { urlCount: 1, successful: 0 },
+	}));
+	const singleFailRaw = singleFetchFail.render(100).join("\n");
+	assert.ok(singleFailRaw.includes(theme.fg("error", "●")), "single-URL fetch failure must use error dot");
+	assert.deepEqual(plain(singleFetchFail.render(100)), [
+		"● fetch     fail.example  · 0/1 pages",
+		"└─ https://fail.example: HTTP 502 Bad Gateway",
+	]);
 });

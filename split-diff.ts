@@ -29,7 +29,7 @@ export interface PreparedSplitDiff {
 }
 
 const diffLinePattern = /^([+-\s])(\s*\d*)\s(.*)$/;
-const hunkHeaderPattern = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const hunkHeaderPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const maxWordDiffTokens = 120;
 const maxAlignMatrixCells = 2500;
 const minPairSimilarity = 0.45;
@@ -172,6 +172,8 @@ function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumW
 	let inHunk = false;
 	let oldNum = 1;
 	let newNum = 1;
+	let oldRemaining = 0;
+	let newRemaining = 0;
 	let i = 0;
 
 	while (i < rawLines.length) {
@@ -184,7 +186,10 @@ function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumW
 			hunkCount++;
 			inHunk = true;
 			oldNum = Number.parseInt(hunkMatch[1]!, 10);
-			newNum = Number.parseInt(hunkMatch[2]!, 10);
+			oldRemaining = hunkMatch[2] !== undefined ? Number.parseInt(hunkMatch[2], 10) : 1;
+			newNum = Number.parseInt(hunkMatch[3]!, 10);
+			newRemaining = hunkMatch[4] !== undefined ? Number.parseInt(hunkMatch[4], 10) : 1;
+			if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
 			i++;
 			continue;
 		}
@@ -199,10 +204,11 @@ function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumW
 			continue;
 		}
 
-		if (raw.startsWith("-")) {
+		if (raw.startsWith("-") && oldRemaining > 0) {
 			const removed: ParsedLine[] = [];
-			while (i < rawLines.length && rawLines[i]!.startsWith("-") && !rawLines[i]!.startsWith("--- ")) {
+			while (i < rawLines.length && oldRemaining > 0 && rawLines[i]!.startsWith("-")) {
 				const num = String(oldNum++);
+				oldRemaining--;
 				noteNum(num);
 				removed.push({ prefix: "-", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
 				i++;
@@ -210,31 +216,37 @@ function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumW
 			// Skip "\ No newline at end of file" between removed and added lines in a hunk.
 			while (i < rawLines.length && rawLines[i]!.startsWith("\\ No newline")) i++;
 			const added: ParsedLine[] = [];
-			while (i < rawLines.length && rawLines[i]!.startsWith("+") && !rawLines[i]!.startsWith("+++ ")) {
+			while (i < rawLines.length && newRemaining > 0 && rawLines[i]!.startsWith("+")) {
 				const num = String(newNum++);
+				newRemaining--;
 				noteNum(num);
 				added.push({ prefix: "+", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
 				i++;
 			}
 			pairs.push(...alignChangeBlock(removed, added));
+			if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
 			continue;
 		}
 
-		if (raw.startsWith("+")) {
+		if (raw.startsWith("+") && newRemaining > 0) {
 			const added: ParsedLine[] = [];
-			while (i < rawLines.length && rawLines[i]!.startsWith("+") && !rawLines[i]!.startsWith("+++ ")) {
+			while (i < rawLines.length && newRemaining > 0 && rawLines[i]!.startsWith("+")) {
 				const num = String(newNum++);
+				newRemaining--;
 				noteNum(num);
 				added.push({ prefix: "+", lineNum: num, content: sanitizeCode(rawLines[i]!.slice(1)) });
 				i++;
 			}
 			pairs.push(...alignChangeBlock([], added));
+			if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
 			continue;
 		}
 
-		if (raw.startsWith(" ")) {
+		if (raw.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
 			const oldStr = String(oldNum++);
 			const newStr = String(newNum++);
+			oldRemaining--;
+			newRemaining--;
 			noteNum(oldStr);
 			noteNum(newStr);
 			const content = sanitizeCode(raw.slice(1));
@@ -243,6 +255,7 @@ function parseUnifiedPatchPairs(patchText: string): { pairs: DiffPair[]; maxNumW
 				oldLine: { prefix: " ", lineNum: oldStr, content },
 				newLine: { prefix: " ", lineNum: newStr, content },
 			});
+			if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
 			i++;
 			continue;
 		}
@@ -421,6 +434,7 @@ function wrapByColumn(text: string, maxWidth: number): string[] {
 	if (maxWidth <= 0) return [""];
 	const total = visibleWidth(text);
 	if (total <= maxWidth) return [text];
+	const hasAnsi = text.includes("\x1b");
 	const chunks: string[] = [];
 	let col = 0;
 	while (col < total) {
@@ -431,7 +445,8 @@ function wrapByColumn(text: string, maxWidth: number): string[] {
 			pieceWidth = visibleWidth(piece);
 			if (pieceWidth <= 0) break;
 		}
-		chunks.push(piece);
+		// Close inverse/foreground SGR state so wrapped slices never bleed into right padding or margins.
+		chunks.push(hasAnsi && piece.includes("\x1b") ? `${piece}\x1b[27;39m` : piece);
 		col += pieceWidth;
 	}
 	return chunks.length > 0 ? chunks : [""];
@@ -486,8 +501,9 @@ export function renderPreparedSplitDiff(options: {
 	header: string;
 }): string[] {
 	const { prepared, width, theme, header } = options;
+	if (width < 1) return [];
 	const { pairs, maxNumWidth } = prepared;
-	const padding = Math.min(options.padding, Math.floor((width - 1) / 2));
+	const padding = Math.max(0, Math.min(options.padding, Math.floor((width - 1) / 2)));
 	const inner = width - padding * 2;
 	const separator = theme.fg("dim", " │ ");
 	const sepWidth = 3;

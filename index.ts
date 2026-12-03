@@ -32,11 +32,11 @@ const tools = new Set(["read", "bash", "powershell", "edit", "write", "ls", "cod
 const fffPackage = /^npm:@ff-labs\/pi-fff(?:@[^/]+)?$/;
 const webAccessPackage = /^npm:pi-web-access(?:@[^/]+)?$/;
 const scriptHeader = /^Script (?:completed|failed)\r?\nWall time [\d.]+ seconds\r?\nOutput:\s*$/;
-const shellStatusPattern = /^Command (?:exited with code (\d+)|timed out after (.+)|aborted|terminated without an exit code)$/;
+const shellStatusPattern = /^Command (?:exited with code (\d+)|timed out after (.+?)(?:\.\s+(.+))?|aborted|terminated without an exit code)$/;
 const shellFooterPattern = /^\[Showing (?:lines |last ).+?\. (?:Full output: (.+)|Could not save the full output: (.+))\]$/;
 const readMoreFooterPattern = /^\[(\d+) more lines in file\. Use offset=(\d+) to continue\.\]$/;
 const readShowingFooterPattern = /^\[Showing lines (\d+)-(\d+) of (\d+)(?: \([^)]*\))?\. Use offset=(\d+) to continue\.\]$/;
-const genericFooterPattern = /^\[(?:Showing lines |Truncated |Matches truncated|Results truncated|Entries truncated|Line \d+ is |\d+ more lines in file\.)/;
+const genericFooterPattern = /^\[(?:Showing lines |Truncated |Matches truncated|Results truncated|Entries truncated|Line \d+ is |\d+ more lines in file\.|\d+ (?:matches|results|entries) limit reached\b|\d+(?:\.\d+)?\s*(?:B|KB|MB|GB) limit reached\b|Some lines truncated to \d+ chars\.)/;
 const lowSignalErrorLine = /^(?:see\b.*\blog|for details\b|npm err!\s*(?:a complete log|code\b|path\b|errno\b|syscall\b)|yarn\s+error\b.*exit code|exit status \d+|at\s+(?:Object\.|async\s+)?[^\s]+(?:\s*\([^)]+\))?|stack trace:?|\^+~*|\|\s*\^+|[=\-*_─━·.]{3,})$/i;
 const highSignalErrorLine = /(?:^|\b)(?:assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|error:|err!|expected\b|received\b|fail(?:ed|ure)?\b|fatal:|panic:|traceback|exception\b|enoent|eacces|eperm|econnrefused|etimedout|command not found|not recognized|permission denied|no such file|cannot find|failed to|segmentation fault|killed|abort(?:ed)?|timed out)|错误|失败|不存在|拒绝访问/i;
 const webFailureLinePattern = /\b(?:error|failed|timeout|timed out|http\s+\d{3}|forbidden|not found|unreachable|refused|denied)\b|失败|错误|超时/i;
@@ -349,7 +349,10 @@ function formatCharCount(chars: number, zh: boolean): string {
 
 function formatCost(cost: number): string {
 	if (!Number.isFinite(cost) || cost <= 0) return "";
-	if (cost < 0.01) return `$${cost.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+	if (cost < 0.01) {
+		const fixed = cost.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+		return fixed === "0" ? "<$0.0001" : `$${fixed}`;
+	}
 	return `$${cost.toFixed(2)}`;
 }
 
@@ -361,9 +364,8 @@ function isLinkablePath(raw: string): boolean {
 	return Boolean(raw) && !/[*?[\]{}]/.test(raw);
 }
 
-// Pi's read tool normalizes the argument before trying alternate on-disk spellings.
-// Keep this in sync with core/tools/path-utils; the resolver is private to Pi.
-function resolveReadTarget(raw: string, cwd: string): string | undefined {
+// Pi's built-in tools normalize path arguments via core/tools/path-utils (private to Pi).
+function resolveToolTarget(raw: string, cwd: string): string | undefined {
 	if (!raw) return undefined;
 	let path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
 	if (process.platform === "win32" && !path.includes("\\")) {
@@ -376,7 +378,13 @@ function resolveReadTarget(raw: string, cwd: string): string | undefined {
 	} else if (path.startsWith("file://")) {
 		try { path = fileURLToPath(path); } catch { return undefined; }
 	}
-	const target = resolve(cwd, path);
+	return resolve(cwd, path);
+}
+
+// Pi's read tool additionally tries alternate macOS on-disk spellings.
+function resolveReadTarget(raw: string, cwd: string): string | undefined {
+	const target = resolveToolTarget(raw, cwd);
+	if (!target) return undefined;
 	const nfd = target.normalize("NFD");
 	const curly = target.replaceAll("'", "’");
 	const screenshot = target.replace(/ (AM|PM)\./gi, "\u202f$1.");
@@ -384,13 +392,19 @@ function resolveReadTarget(raw: string, cwd: string): string | undefined {
 	return [target, screenshot, nfd, curly, nfd.replaceAll("'", "’")].find(existsSync) ?? target;
 }
 
-function buildFileLink(rawPath: string, cwd: string): string | undefined {
-	if (!getCapabilities().hyperlinks || !isLinkablePath(rawPath)) return undefined;
+function pathToFileLink(absolutePath: string | undefined): string | undefined {
+	if (!getCapabilities().hyperlinks || !absolutePath) return undefined;
 	try {
-		return pathToFileURL(resolve(cwd, rawPath)).href;
+		return pathToFileURL(absolutePath).href;
 	} catch {
 		return undefined;
 	}
+}
+
+function buildFileLink(rawPath: string, cwd: string, literal = false): string | undefined {
+	if (!getCapabilities().hyperlinks || !rawPath) return undefined;
+	if (!literal && !isLinkablePath(rawPath)) return undefined;
+	return pathToFileLink(resolveToolTarget(rawPath, cwd));
 }
 
 function shortenUrl(raw: string): string {
@@ -696,6 +710,10 @@ function normalizeSlashes(value: string): string {
 	return value.replaceAll("\\", "/");
 }
 
+function isWithinBase(rel: string): boolean {
+	return rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
+}
+
 function shortenPath(raw: string, cwd: string): string {
 	const cleaned = oneLine(raw);
 	if (!cleaned) return "";
@@ -706,14 +724,14 @@ function shortenPath(raw: string, cwd: string): string {
 	const resolved = resolve(cleaned);
 	const relCwd = relative(cwd, resolved);
 	if (relCwd === "") return ".";
-	if (!relCwd.startsWith("..") && !isAbsolute(relCwd)) {
+	if (isWithinBase(relCwd)) {
 		return normalizeSlashes(relCwd);
 	}
 	const home = homedir();
 	if (home) {
 		const relHome = relative(home, resolved);
 		if (relHome === "") return "~";
-		if (!relHome.startsWith("..") && !isAbsolute(relHome)) {
+		if (isWithinBase(relHome)) {
 			return `~/${normalizeSlashes(relHome)}`;
 		}
 	}
@@ -755,10 +773,11 @@ function stylePath(displayPath: string, range: string, maxWidth: number, theme: 
 
 function formatDuration(durationMs: number | undefined): string {
 	if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
-	if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
-	if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)}s`;
-	const minutes = Math.floor(durationMs / 60_000);
-	const seconds = Math.round((durationMs % 60_000) / 1000);
+	if (durationMs < 999.5) return `${Math.round(durationMs)}ms`;
+	if (durationMs < 59_950) return `${(durationMs / 1000).toFixed(1)}s`;
+	const totalSeconds = Math.round(durationMs / 1000);
+	const minutes = Math.floor(totalSeconds / 60);
+	const seconds = totalSeconds % 60;
 	return `${minutes}m${seconds}s`;
 }
 
@@ -1006,7 +1025,7 @@ function renderSubject(
 	if (name === "read") {
 		if (invalidPath) return theme.fg("error", truncateToWidth(invalidArgText, maxWidth, "…"));
 		const target = typeof rawPathArg === "string" ? resolveReadTarget(rawPathArg, cwd) : undefined;
-		const fileLink = target ? buildFileLink(target, cwd) : undefined;
+		const fileLink = pathToFileLink(target);
 		const range = formatReadLineRange(args?.offset, args?.limit);
 		if (target && basename(target) === "SKILL.md") {
 			const skillDir = oneLine(basename(dirname(target))) || "SKILL.md";
@@ -1018,7 +1037,7 @@ function renderSubject(
 
 	const rawPath = oneLine(rawPathArg);
 	const displayPath = shortenPath(rawPath, cwd);
-	const fileLink = buildFileLink(rawPath, cwd);
+	const fileLink = buildFileLink(rawPath, cwd, !searchTools.has(name));
 
 	if (searchTools.has(name)) {
 		if (isInvalidStringArg(args?.pattern)) {
@@ -1150,7 +1169,7 @@ function fullOutputDetail(
 	cwd: string,
 	zh = isChineseUi(),
 ): Line {
-	const url = getCapabilities().hyperlinks ? pathToFileURL(resolve(cwd, path)).href : undefined;
+	const url = pathToFileLink(resolve(cwd, path));
 	const notice = zh ? `截断 · 全文 ${shortenPath(path, cwd)}` : `truncated · full ${shortenPath(path, cwd)}`;
 	return detailLine(theme, preview, color, notice, url);
 }
@@ -1282,7 +1301,7 @@ function buildToolLines(
 	const animating = context.isPartial && !isError;
 	const output = result.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
 	const truncatedText = details?.truncation?.content;
-	const hasPreview = !isError && typeof truncatedText === "string" && (name === "ls" || truncatedText.length > 0);
+	const hasPreview = !isError && typeof truncatedText === "string" && (name === "ls" || name === "find" || name === "grep" || truncatedText.length > 0);
 	const rawText = hasPreview ? truncatedText : output;
 	const rawLines = stripTerminalSequences(rawText).split(/\r\n?|\n/);
 	const lines = rawLines.map(oneLine).filter(Boolean);
@@ -1292,6 +1311,7 @@ function buildToolLines(
 	const shellStatus = shellStatusMatch ? lines.pop() : undefined;
 	const exitCode = shellStatusMatch?.[1];
 	const timeoutDuration = shellStatusMatch?.[2];
+	const timeoutDetail = shellStatusMatch?.[3];
 	const shellAborted = Boolean(shellStatus && /^Command aborted$/.test(shellStatus));
 	const shellTerminated = Boolean(shellStatus && /^Command terminated/.test(shellStatus));
 
@@ -1312,10 +1332,9 @@ function buildToolLines(
 	);
 	const image = result.content.find((block) => block.type === "image");
 
-	const fetchMulti = name === "fetch_content" && !context.isPartial && !isError && typeof details?.urlCount === "number" && details.urlCount > 1;
-	const fetchHasSuccess = fetchMulti && typeof details.successful === "number";
-	const fetchAllFailed = fetchHasSuccess && details.successful === 0;
-	const fetchPartialFailed = fetchHasSuccess && details.successful! > 0 && details.successful! < details.urlCount!;
+	const fetchChecked = name === "fetch_content" && !context.isPartial && !isError && typeof details?.urlCount === "number" && details.urlCount > 0 && typeof details.successful === "number";
+	const fetchAllFailed = fetchChecked && details.successful === 0;
+	const fetchPartialFailed = fetchChecked && details.urlCount! > 1 && details.successful! > 0 && details.successful! < details.urlCount!;
 
 	const searchMulti = name === "web_search" && !context.isPartial && !isError && typeof details?.queryCount === "number" && details.queryCount > 0 && typeof details.successfulQueries === "number";
 	const searchAllFailed = searchMulti && details.successfulQueries === 0;
@@ -1335,8 +1354,8 @@ function buildToolLines(
 	const contentLines = rawLines.filter((l, idx) => {
 		const trimmed = l.trim();
 		if (!trimmed) return false;
-		// A structured ls preview contains filenames only, even if one looks like a notice.
-		if (name === "ls" && hasPreview) return true;
+		// Structured previews for ls/find/grep contain entries only, even if one looks like a notice.
+		if ((name === "ls" || name === "find" || name === "grep") && hasPreview) return true;
 		if (idx >= rawLines.length - 3 && (shellFooterPattern.test(trimmed) || genericFooterPattern.test(trimmed))) {
 			return false;
 		}
@@ -1503,7 +1522,7 @@ function buildToolLines(
 			metrics.push({ text: zh ? `抓取 ${details.fetchUrls.length} 页` : `fetched ${details.fetchUrls.length}`, color: "muted", priority: 2 });
 		}
 	} else if (name === "fetch_content") {
-		if (details?.urlCount === 1) {
+		if (details?.urlCount === 1 && !fetchAllFailed) {
 			if (typeof details.totalChars === "number") {
 				metrics.push({ text: formatCharCount(details.totalChars, zh), color: "muted", priority: 1 });
 			}
@@ -1603,7 +1622,10 @@ function buildToolLines(
 	// Determine whether a 2nd branch detail line is genuinely needed.
 	let preview = shell && !isError ? lines.at(-1) : lines[0];
 	if (shell && isError) {
-		preview = pickShellErrorLine(lines) ?? shellStatus;
+		const shellErrorLine = pickShellErrorLine(lines);
+		preview = shellErrorLine && (!timeoutDetail || highSignalErrorLine.test(shellErrorLine))
+			? shellErrorLine
+			: (timeoutDetail ?? shellErrorLine ?? shellStatus);
 	} else if (webAccess && (isError || allFailed || partialFailed)) {
 		preview = pickWebFailureLine(lines);
 	} else if (preview && lines.length > 1) {
@@ -1639,18 +1661,20 @@ function buildToolLines(
 		out.push(detailLine(theme, preview || (zh ? "首行超出大小限制" : "First line exceeds size limit"), "warning", zh ? "截断" : "truncated"));
 	} else if (context.isPartial && webAccess && (details?.curatorUrl || details?.phase === "curator-fallback")) {
 		const hintParts: string[] = [];
-		if (details.shortcut) hintParts.push(zh ? `${details.shortcut} 重开` : `${details.shortcut} reopen`);
+		const shortcut = oneLine(details.shortcut);
+		if (shortcut) hintParts.push(zh ? `${shortcut} 重开` : `${shortcut} reopen`);
 		if (typeof details.timeoutSeconds === "number" && details.timeoutSeconds > 0) {
 			hintParts.push(zh ? `${details.timeoutSeconds}s 后自动提交` : `auto-submit in ${details.timeoutSeconds}s`);
 		}
+		const curatorUrl = oneLine(details.curatorUrl);
 		const openErr = oneLine(details.browserOpenError);
 		if (openErr) {
-			const body = details.curatorUrl ? `${details.curatorUrl} (${openErr})` : openErr;
+			const body = curatorUrl ? `${curatorUrl} (${openErr})` : openErr;
 			const notice = hintParts.join(" · ") || (zh ? "浏览器打开失败" : "browser open failed");
-			out.push(detailLine(theme, body, "warning", notice, details.curatorUrl ? buildWebLink(details.curatorUrl) : undefined));
-		} else if (details.curatorUrl) {
+			out.push(detailLine(theme, body, "warning", notice, curatorUrl ? buildWebLink(curatorUrl) : undefined));
+		} else if (curatorUrl) {
 			const notice = hintParts.join(" · ") || (zh ? "浏览器中确认" : "review in browser");
-			out.push(detailLine(theme, details.curatorUrl, "accent", notice, buildWebLink(details.curatorUrl)));
+			out.push(detailLine(theme, curatorUrl, "accent", notice, buildWebLink(curatorUrl)));
 		} else if (hintParts.length > 0) {
 			out.push(detailLine(theme, hintParts.join(" · "), "warning"));
 		}
@@ -1698,7 +1722,7 @@ function buildSplitDiffHeader(
 ): string {
 	const rawPath = oneLine(args?.file_path ?? args?.path);
 	const displayPath = shortenPath(rawPath, cwd) || "…";
-	const fileLink = buildFileLink(rawPath, cwd);
+	const fileLink = buildFileLink(rawPath, cwd, true);
 	const range = typeof details?.firstChangedLine === "number" && details.firstChangedLine > 0
 		? `:${Math.floor(details.firstChangedLine)}`
 		: "";
