@@ -1,6 +1,7 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	formatReadLineRange,
 	type AgentToolResult,
@@ -360,13 +361,27 @@ function isLinkablePath(raw: string): boolean {
 	return Boolean(raw) && !/[*?[\]{}]/.test(raw);
 }
 
-function normalizeReadPath(rawPath: string): string {
-	const path = rawPath.replace(/^@/, "");
-	if (path === "~") return homedir();
-	if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
-		return join(homedir(), path.slice(2));
+// Pi's read tool normalizes the argument before trying alternate on-disk spellings.
+// Keep this in sync with core/tools/path-utils; the resolver is private to Pi.
+function resolveReadTarget(raw: string, cwd: string): string | undefined {
+	if (!raw) return undefined;
+	let path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
+	if (process.platform === "win32" && !path.includes("\\")) {
+		path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
+			(_, drive: string, tail = "") => `${drive.toUpperCase()}:\\${tail.replaceAll("/", "\\")}`);
 	}
-	return path;
+	if (path === "~") path = homedir();
+	else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+		path = join(homedir(), path.slice(2));
+	} else if (path.startsWith("file://")) {
+		try { path = fileURLToPath(path); } catch { return undefined; }
+	}
+	const target = resolve(cwd, path);
+	const nfd = target.normalize("NFD");
+	const curly = target.replaceAll("'", "’");
+	const screenshot = target.replace(/ (AM|PM)\./gi, "\u202f$1.");
+	if (target === nfd && target === curly && target === screenshot) return target;
+	return [target, screenshot, nfd, curly, nfd.replaceAll("'", "’")].find(existsSync) ?? target;
 }
 
 function buildFileLink(rawPath: string, cwd: string): string | undefined {
@@ -987,24 +1002,23 @@ function renderSubject(
 
 	const rawPathArg = args?.file_path ?? args?.path;
 	const invalidPath = isInvalidStringArg(rawPathArg);
-	const inputPath = oneLine(rawPathArg);
-	const rawPath = name === "read" ? normalizeReadPath(inputPath) : inputPath;
-	const displayPath = shortenPath(rawPath, cwd);
-	const fileLink = buildFileLink(rawPath, cwd);
-
 	const invalidArgText = isChineseUi() ? "[无效参数]" : "[invalid arg]";
 	if (name === "read") {
 		if (invalidPath) return theme.fg("error", truncateToWidth(invalidArgText, maxWidth, "…"));
+		const target = typeof rawPathArg === "string" ? resolveReadTarget(rawPathArg, cwd) : undefined;
+		const fileLink = target ? buildFileLink(target, cwd) : undefined;
 		const range = formatReadLineRange(args?.offset, args?.limit);
-		if (rawPath) {
-			const resolvedPath = resolve(cwd, rawPath);
-			if (basename(resolvedPath) === "SKILL.md") {
-				const skillDir = basename(dirname(resolvedPath)) || "SKILL.md";
-				return styleSkill(skillDir, range, maxWidth, theme, fileLink);
-			}
+		if (target && basename(target) === "SKILL.md") {
+			const skillDir = oneLine(basename(dirname(target))) || "SKILL.md";
+			return styleSkill(skillDir, range, maxWidth, theme, fileLink);
 		}
-		return stylePath(displayPath || "…", range, maxWidth, theme, fileLink);
+		const label = target ? shortenPath(target, cwd) : oneLine(rawPathArg);
+		return stylePath(label || "…", range, maxWidth, theme, fileLink);
 	}
+
+	const rawPath = oneLine(rawPathArg);
+	const displayPath = shortenPath(rawPath, cwd);
+	const fileLink = buildFileLink(rawPath, cwd);
 
 	if (searchTools.has(name)) {
 		if (isInvalidStringArg(args?.pattern)) {
@@ -1268,7 +1282,8 @@ function buildToolLines(
 	const animating = context.isPartial && !isError;
 	const output = result.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
 	const truncatedText = details?.truncation?.content;
-	const rawText = !isError && typeof truncatedText === "string" && truncatedText ? truncatedText : output;
+	const hasPreview = !isError && typeof truncatedText === "string" && (name === "ls" || truncatedText.length > 0);
+	const rawText = hasPreview ? truncatedText : output;
 	const rawLines = stripTerminalSequences(rawText).split(/\r\n?|\n/);
 	const lines = rawLines.map(oneLine).filter(Boolean);
 	const tail = lines.at(-1);
@@ -1320,8 +1335,8 @@ function buildToolLines(
 	const contentLines = rawLines.filter((l, idx) => {
 		const trimmed = l.trim();
 		if (!trimmed) return false;
-		if (name === "ls" && details?.entryLimitReached && idx === rawLines.length - 1 && rawLines[idx - 1] === "" &&
-			trimmed.startsWith(`[${details.entryLimitReached} entries limit reached.`)) return false;
+		// A structured ls preview contains filenames only, even if one looks like a notice.
+		if (name === "ls" && hasPreview) return true;
 		if (idx >= rawLines.length - 3 && (shellFooterPattern.test(trimmed) || genericFooterPattern.test(trimmed))) {
 			return false;
 		}
@@ -1526,8 +1541,14 @@ function buildToolLines(
 	} else if (name === "source_check") {
 		metrics.push({ text: contentLines.length > 0 ? (zh ? "已核查" : "verified") : (zh ? "无结果" : "no results"), color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
 	} else if (name === "ls") {
-		const empty = contentLines.length === 0 || (contentLines.length === 1 && /^\(empty directory\)$/i.test(contentLines[0]!));
-		metrics.push({ text: empty ? (zh ? "空目录" : "empty dir") : (zh ? `${contentLines.length} 项` : plural(contentLines.length, "item")), color: empty ? "dim" : "muted", priority: 1 });
+		const limit = details?.entryLimitReached;
+		// Pi has counted complete entries, including filenames that span multiple lines.
+		const hasLimitFooter = limit && !hasPreview && rawLines.at(-2) === "" &&
+			rawLines.at(-1)?.startsWith(`[${limit} entries limit reached.`);
+		const count = hasLimitFooter ? limit : contentLines.length;
+		const empty = !limit && !details?.truncation?.truncated &&
+			(count === 0 || rawText.trim() === "(empty directory)");
+		metrics.push({ text: empty ? (zh ? "空目录" : "empty dir") : (zh ? `${count} 项` : plural(count, "item")), color: empty ? "dim" : "muted", priority: 1 });
 		if (typeof details?.entryLimitReached === "number" && details.entryLimitReached > 0 && !fullOutputPath) {
 			metrics.push({ text: zh ? `上限 ${details.entryLimitReached}` : `limit ${details.entryLimitReached}`, color: "warning", priority: 0 });
 		} else if (truncated && !fullOutputPath) {

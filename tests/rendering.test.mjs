@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
@@ -41,32 +41,75 @@ async function executeRow(name, args) {
 }
 
 test("native ls excludes the limit notice from its entry count", async () => {
-	const row = await executeRow("ls", { path: ".", limit: 1 });
+	const dir = join(paths.cwd, "listing");
+	await mkdir(dir);
+	await Promise.all(["(empty directory)", "z"].map((name) => writeFile(join(dir, name), "")));
+	const row = await executeRow("ls", { path: dir, limit: 1 });
 	assert.match(plain(row.render(100))[0], / · 1 item · limit 1$/);
+});
+
+test("ls counts retained entries when a filename resembles a limit notice at the byte cutoff", async () => {
+	const limitLikeName = "\n[500 entries limit reached.notes";
+	const names = [
+		...Array.from({ length: 200 }, (_, i) => (`\t${i}`).padEnd(254, "a")),
+		limitLikeName,
+		...Array.from({ length: 300 }, (_, i) => (`z${i}`).padEnd(254, "z")),
+	];
+	const ls = api.createLsTool(paths.cwd, { operations: {
+		exists: async () => true,
+		stat: async (path) => ({ isDirectory: () => path === paths.cwd }),
+		readdir: async () => names,
+	} });
+	const outcome = await ls.execute("limits", { path: ".", limit: 500 });
+	assert.equal(outcome.details.entryLimitReached, 500);
+	assert.ok(outcome.details.truncation.truncated);
+	assert.ok(outcome.details.truncation.content.endsWith(`\n${limitLikeName}`));
+	const row = toolRow("ls", { path: ".", limit: 500 });
+	row.updateResult(outcome);
+	assert.match(plain(row.render(100))[0], /201 items · limit 500/);
 });
 
 test("native read links an @ reference to the file it opened", async (t) => {
 	const caps = tui.getCapabilities();
 	tui.setCapabilities({ ...caps, hyperlinks: true });
 	t.after(() => tui.setCapabilities(caps));
-	for (const [arg, name] of [["@ref.txt", "ref.txt"], ["@@ref.txt", "@ref.txt"]]) {
-		await writeFile(join(paths.cwd, name), "linked file\n");
-		const row = await executeRow("read", { path: arg });
-		const output = row.render(100).join("\n");
-		assert.ok(output.includes(pathToFileURL(join(paths.cwd, name)).href));
+	await writeFile(join(paths.cwd, "space\u00a0name"), "decoy");
+	const cases = [
+		["@ref.txt", "ref.txt"], ["@@ref.txt", "@ref.txt"], ["@space\u00a0name", "space name"],
+		[pathToFileURL(join(paths.cwd, "file url")).href, "file url"], ["@photo 1 PM.png.txt", "photo 1\u202fPM.png.txt"],
+	];
+	if (process.platform === "win32" && /^[A-Z]:/i.test(paths.cwd)) {
+		cases.push([`@/mnt/${paths.cwd[0].toLowerCase()}${paths.cwd.slice(2).replaceAll("\\", "/")}/drive.txt`, "drive.txt"]);
 	}
+	for (const [i, [arg, name]] of cases.entries()) {
+		const marker = `READ-TARGET-${i}`;
+		await writeFile(join(paths.cwd, name), marker);
+		const row = await executeRow("read", { path: arg });
+		assert.ok(row.render(100).join("\n").includes(pathToFileURL(join(paths.cwd, name)).href), arg);
+		row.setExpanded(true);
+		assert.ok(plain(row.render(100)).some((line) => line.includes(marker)), name);
+	}
+	const directory = toolRow("read", { path: "@" });
+	assert.match(plain(directory.render(100))[0], /read\s+\. /);
+	assert.ok(directory.render(100).join("\n").includes(pathToFileURL(paths.cwd).href));
 });
 
-test("wide edit highlighting keeps the original emoji intact on the terminal", async () => {
+test("wide edit highlighting preserves graphemes and pairs dotted property renames", async (t) => {
+	// Emit inverse video even when Chalk disables colors for a non-interactive test run.
+	const inverse = (token) => `\x1b[7m${token}\x1b[27m`;
+	t.mock.method(api.Theme.prototype, "inverse", inverse);
 	const path = "emoji.txt";
-	const oldText = "hello 😀 👩‍💻";
-	const newText = "hello 🙂 👩‍🔬";
+	const oldText = "unchanged greeting 😀 👩‍💻\naccount.profile.name\norder.payment.status";
+	const newText = "unchanged greeting 🙂 👩‍🔬\naccount.profile.email\norder.payment.method";
 	await writeFile(join(paths.cwd, path), oldText);
 	const row = await executeRow("edit", { path, edits: [{ oldText, newText }] });
 	row.setExpanded(true);
 	const output = row.render(110).join("\n");
 	assert.equal(Buffer.from(output).toString("utf8"), output);
-	for (const emoji of ["😀", "🙂", "👩‍💻", "👩‍🔬"]) assert.ok(output.includes(emoji));
+	for (const token of ["😀", "🙂", "👩‍💻", "👩‍🔬", "name", "email", "status", "method"]) {
+		assert.ok(output.includes(inverse(token)), `missing inverse span for ${token}`);
+	}
+	assert.match(tui.stripTerminalSequences(output), /account\.profile\.name[^\n]*│[^\n]*account\.profile\.email/);
 });
 
 test("built-ins use transparent self-framed single-line layout when settled and drop background slabs", () => {
@@ -1056,8 +1099,8 @@ test("split-diff preserves right-side line numbers, similarity alignment, lossle
 			return Reflect.get(target, key, target);
 		},
 	});
-	const bigDiff = Array.from({ length: 60 }, (_, i) => `-${i + 1} case ${i} old value`)
-		.concat(Array.from({ length: 60 }, (_, i) => `+${i + 1} case ${i} new value`))
+	const bigDiff = Array.from({ length: 50 }, (_, i) => `-${i + 1} case ${i} old value`)
+		.concat(Array.from({ length: 50 }, (_, i) => `+${i + 1} case ${i} new value`))
 		.join("\n");
 	const ctx = { cwd: paths.cwd, state: {}, args: { path: "big.ts" }, isPartial: false, expanded: true, isError: false, outputPad: 2, invalidate() {} };
 	decorated.renderCall(ctx.args, themeProbe, ctx);

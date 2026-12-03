@@ -48,39 +48,47 @@ function parseDiffLine(line: string): ParsedLine | undefined {
 	};
 }
 
-const wordSegments = new Intl.Segmenter("en", { granularity: "word" });
+const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
 
 function tokenizeWords(text: string): string[] {
-	return Array.from(wordSegments.segment(text), ({ segment }) => segment);
+	if (/^[\x00-\x7f]*$/.test(text)) return text.match(/\s+|\w+|[^\s\w]/g) ?? [];
+	const tokens: string[] = [];
+	let previousGroup = "";
+	for (const { segment } of graphemes.segment(text)) {
+		const group = /^\w$/.test(segment) ? "identifier" : /^\s+$/.test(segment) ? "space" : "";
+		if (group && group === previousGroup) tokens[tokens.length - 1] += segment;
+		else tokens.push(segment);
+		previousGroup = group;
+	}
+	return tokens;
 }
 
-function lineSimilarity(a: string, b: string): number {
-	const aTrim = a.trim();
-	const bTrim = b.trim();
-	if (aTrim === bTrim) return aTrim.length > 0 ? 1 : 0.5;
-	if (!aTrim || !bTrim) return 0;
+interface LineProfile {
+	text: string;
+	counts: Map<string, number>;
+	weight: number;
+}
 
-	const aTokens = tokenizeWords(aTrim).filter((tok) => !/^\s+$/.test(tok));
-	const bTokens = tokenizeWords(bTrim).filter((tok) => !/^\s+$/.test(tok));
-	if (aTokens.length === 0 || bTokens.length === 0) return 0;
-
+function profileLine(line: ParsedLine): LineProfile {
+	const text = line.content.trim();
 	const counts = new Map<string, number>();
-	let aWeight = 0;
-	for (const tok of aTokens) {
-		counts.set(tok, (counts.get(tok) ?? 0) + 1);
-		aWeight += tok.length;
+	let weight = 0;
+	for (const token of tokenizeWords(text)) {
+		if (/^\s+$/.test(token)) continue;
+		counts.set(token, (counts.get(token) ?? 0) + 1);
+		weight += token.length;
 	}
-	let bWeight = 0;
+	return { text, counts, weight };
+}
+
+function lineSimilarity(a: LineProfile, b: LineProfile): number {
+	if (a.text === b.text) return a.text ? 1 : 0.5;
+	if (!a.weight || !b.weight) return 0;
 	let matchedWeight = 0;
-	for (const tok of bTokens) {
-		bWeight += tok.length;
-		const rem = counts.get(tok) ?? 0;
-		if (rem > 0) {
-			counts.set(tok, rem - 1);
-			matchedWeight += tok.length;
-		}
+	for (const [token, count] of a.counts) {
+		matchedWeight += token.length * Math.min(count, b.counts.get(token) ?? 0);
 	}
-	return (2 * matchedWeight) / (aWeight + bWeight);
+	return (2 * matchedWeight) / (a.weight + b.weight);
 }
 
 function alignChangeBlock(removed: ParsedLine[], added: ParsedLine[]): DiffPair[] {
@@ -104,9 +112,8 @@ function alignChangeBlock(removed: ParsedLine[], added: ParsedLine[]): DiffPair[
 		return out;
 	}
 
-	const scores: number[][] = Array.from({ length: rLen }, (_, i) =>
-		Array.from({ length: aLen }, (_, j) => lineSimilarity(removed[i]!.content, added[j]!.content)),
-	);
+	const oldProfiles = removed.map(profileLine);
+	const newProfiles = added.map(profileLine);
 	const dp: number[][] = Array.from({ length: rLen + 1 }, () => new Array<number>(aLen + 1).fill(0));
 	// 0 = skip removed, 1 = skip added, 2 = pair (i, j)
 	const choice: number[][] = Array.from({ length: rLen + 1 }, () => new Array<number>(aLen + 1).fill(0));
@@ -121,7 +128,7 @@ function alignChangeBlock(removed: ParsedLine[], added: ParsedLine[]): DiffPair[
 				best = skipNew;
 				dir = 1;
 			}
-			const sim = scores[i]![j]!;
+			const sim = lineSimilarity(oldProfiles[i]!, newProfiles[j]!);
 			if (sim >= minPairSimilarity) {
 				const pairScore = sim + dp[i + 1]![j + 1]!;
 				if (pairScore > best) {
