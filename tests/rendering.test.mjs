@@ -70,6 +70,20 @@ test("ls counts retained entries when a filename resembles a limit notice at the
 	assert.match(plain(row.render(100))[0], /201 items · limit 500/);
 });
 
+test("read renders literal backslashes in a POSIX filename", { skip: process.platform === "win32" }, async (t) => {
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+	const name = "a\\b.txt";
+	const file = join(paths.cwd, name);
+	await writeFile(file, "literal backslash");
+	for (const path of [name, file]) {
+		const lines = (await executeRow("read", { path })).render(100);
+		assert.ok(lines.join("\n").includes(pathToFileURL(file).href));
+		assert.match(plain(lines)[0], /read\s+a\\b\.txt\b/);
+	}
+});
+
 test("native read links an @ reference to the file it opened", async (t) => {
 	const caps = tui.getCapabilities();
 	tui.setCapabilities({ ...caps, hyperlinks: true });

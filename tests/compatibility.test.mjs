@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { after, test } from "node:test";
-import { builtIns, createSession, loadHost, workspace } from "./pi-host.mjs";
+import { builtIns, createSession, loadHost, packageDir, workspace } from "./pi-host.mjs";
 
 const paths = await workspace();
 after(() => rm(paths.cwd, { recursive: true, force: true }));
@@ -36,7 +37,7 @@ test("manifests load without registering tools and real codemode keeps shell and
 	const { session: native } = await createSession(api, paths, { enabled: false, codemode: true });
 	const { session, extensionsResult } = await createSession(api, paths, { codemode: true });
 	t.after(() => { native.dispose(); session.dispose(); });
-	const plugin = extensionsResult.extensions.find((extension) => /pi-tool-ui[\\/]index\.ts$/.test(extension.path));
+	const plugin = extensionsResult.extensions.find((extension) => extension.path === join(packageDir, "index.ts"));
 	assert.equal(plugin?.toolRenderers?.length, 1);
 	assert.equal(plugin.tools.size, 0);
 	assert.equal(plugin.handlers.size, 0);
