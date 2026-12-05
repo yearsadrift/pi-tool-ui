@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { importPi, packageDir, root } from "./pi-host.mjs";
@@ -20,7 +20,14 @@ for (const source of [githubSource, localSource]) {
 		if (source === localSource) execFileSync("git", ["clone", "--quiet", "--no-local", packageDir, localSource], options);
 		execFileSync(process.execPath, [cli, "install", source], options);
 		const listed = execFileSync(process.execPath, [cli, "list"], options);
-		assert.ok(listed.includes(source), listed);
+		const entries = listed.split(/\r?\n/).map((line) => line.trim());
+		if (source === localSource) {
+			// Pi displays a stored path relative to its settings directory, not the CLI argument.
+			const installedPath = join(cwd, localSource);
+			assert.ok(entries.includes(installedPath) || entries.includes(await realpath(installedPath)), listed);
+		} else {
+			assert.ok(entries.includes(source), listed);
+		}
 
 		// Load only the package registered by the CLI, with no explicit -e or project config.
 		process.env.PI_OFFLINE = "1";

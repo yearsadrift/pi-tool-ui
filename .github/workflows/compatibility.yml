@@ -40,4 +40,6 @@ jobs:
         run: npm run test:install
         env:
           PI_TOOL_UI_GIT_SOURCE: >-
-            git:github.com/${{ github.repository }}@${{ github.sha }}
+            ${{ github.ref == 'refs/heads/main' &&
+            format('git:github.com/{0}', github.repository) ||
+            format('git:github.com/{0}@{1}', github.repository, github.sha) }}
