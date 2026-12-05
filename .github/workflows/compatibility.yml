@@ -1,0 +1,47 @@
+name: Platform compatibility
+
+on:
+  push:
+    branches: [main, 'verify/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # checkout v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      # setup-node v6.5.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Install the Pi host
+        run: >-
+          npm install --global --ignore-scripts
+          @earendil-works/pi-coding-agent@1.8.0
+      - name: Check the Pi command
+        run: pi --version
+      - name: Run renderer tests
+        run: npm test
+      - name: Smoke-test both install sources and load the plugin
+        if: >-
+          github.event_name == 'push' &&
+          github.repository == 'yearsadrift/pi-tool-ui'
+        run: npm run test:install
+        env:
+          PI_TOOL_UI_GIT_SOURCE: >-
+            ${{ github.ref == 'refs/heads/main' &&
+            format('git:github.com/{0}', github.repository) ||
+            format('git:github.com/{0}@{1}', github.repository, github.sha) }}

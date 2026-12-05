@@ -53,11 +53,7 @@
 | `PI_TOOL_UI_LANG` | `en` (default) / `zh` | `en` renders English tool aliases and metrics (`read`, `3 lines`, `exit 1`). `zh` renders aligned 8-column Chinese action labels (`读取文件`, `运行命令`) and Chinese summaries (`3 行`, `退出 1`). |
 | `PI_TOOL_UI_LABELS` | `raw` / `en` | Optional in `zh` mode: keeps raw English short tool names (`read`, `bash`, `pwsh`) while keeping Chinese summaries. |
 
-Example (enable Chinese UI in your shell profile):
-
-```sh
-export PI_TOOL_UI_LANG=zh
-```
+Set `export PI_TOOL_UI_LANG=zh` in Bash/Zsh or `$env:PI_TOOL_UI_LANG = 'zh'` in PowerShell before starting Pi. Use `en` to switch back.
 
 ---
 
@@ -81,7 +77,7 @@ export PI_TOOL_UI_LANG=zh
 
 | Dimension | Details |
 | --- | --- |
-| **Host** | **Pi** (`@earendil-works/pi-coding-agent`) **1.6.1+** (tested on **1.6.1** and **1.7.0**), using `pi.registerToolRenderer()` and `renderShell: "self"` |
+| **Host** | **Pi** (`@earendil-works/pi-coding-agent`) **1.6.1+**, using `pi.registerToolRenderer()` and `renderShell: "self"`. [Native CI](https://github.com/yearsadrift/pi-tool-ui/actions/workflows/compatibility.yml) tests Pi 1.8.0 on Windows, macOS, and Linux. |
 | **Terminal Modes** | **Fullscreen** (mouse click per-row expand, `Ctrl+O`, native scroll & `Ctrl+End`) and **Regular** (`Ctrl+O`, native terminal scrollback) |
 | **Themes** | Semantic Pi theme tokens only—automatically adapts to `dark`, `light`, `system`, and custom themes |
 | **Exports & Images** | Full `/export` HTML fidelity (retains full `write` content and `codemode` script source); respects `terminal.showImages` and `images.blockImages` |
@@ -91,20 +87,43 @@ export PI_TOOL_UI_LANG=zh
 
 ## Installation
 
-Install directly from GitHub in Pi 1.6.1+:
+Install [Pi 1.6.1 or newer](https://github.com/earendil-works/pi#getting-started) and Git first. Run the commands in your system shell, not inside Pi.
+
+### Windows (PowerShell)
+
+Open PowerShell in Windows Terminal. Install [Git for Windows](https://gitforwindows.org/) if `git --version` is not available, then reopen the terminal so it sees Git on `PATH`.
+
+```powershell
+pi --version
+pi install 'git:github.com/yearsadrift/pi-tool-ui'
+pi list
+```
+
+If the PowerShell execution policy blocks `pi.ps1`, use `pi.cmd` in place of `pi`. If you run Pi **inside WSL**, use the Linux instructions in the WSL terminal instead.
+
+### macOS (Zsh)
+
+In Terminal or iTerm2, check `git --version`. If macOS prompts for the Xcode Command Line Tools, install them and run the commands again.
 
 ```sh
+pi --version
 pi install git:github.com/yearsadrift/pi-tool-ui
+pi list
 ```
 
-Or clone locally and install:
+### Linux (Bash or Zsh)
+
+Make sure `git --version` works; if not, install `git` with your distribution's package manager.
 
 ```sh
-git clone https://github.com/yearsadrift/pi-tool-ui.git
-pi install ./pi-tool-ui
+pi --version
+pi install git:github.com/yearsadrift/pi-tool-ui
+pi list
 ```
 
-Run `/reload` in an active Pi session to apply immediately.
+After installation, start Pi or run `/reload` in the session you already have open. `pi list` should show `git:github.com/yearsadrift/pi-tool-ui` under user packages.
+
+For development on any of these systems, you can instead clone the repository with `git clone https://github.com/yearsadrift/pi-tool-ui.git` and run `pi install ./pi-tool-ui` from its parent directory. Pi loads the checkout in place; keep it at that path. Do not install both sources at the same time.
 
 - If you also have another UI extension that styles the same built-in tools (e.g. `pi-tidy`, `pi-claude-code-ui`), disable one in `pi config` to avoid stacked rendering.
 - To prevent `Ctrl+O` from also expanding Pi's startup help/resource header, set `"quietStartup": true` in Pi settings.
@@ -121,6 +140,8 @@ npm run demo -- fullscreen
 npm run demo -- regular
 npm test
 ```
+
+Run `npm run test:install` for the networked smoke test. It installs from GitHub and from a clone of the checked-out commit, verifies that Pi loads the renderer, and leaves your normal Pi configuration alone.
 
 ---
 

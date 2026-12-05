@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -516,7 +516,31 @@ function pickWebFailureLine(lines: string[]): string | undefined {
 	return bodyLines[0] ? stripBullet(bodyLines[0]) : lines[0];
 }
 
-function highlightShellCommand(command: string, theme: Theme): string {
+function shellQuoteEnd(command: string, start: number, powershell: boolean): number {
+	const quote = command[start];
+	const escape = powershell ? "`" : "\\";
+	let end = start + 1;
+	while (end < command.length) {
+		const ch = command[end];
+		if (quote === '"' && ch === escape && end + 1 < command.length) end += 2;
+		else if (ch !== quote) end++;
+		else if (powershell && command[end + 1] === quote) end += 2;
+		else return end + 1;
+	}
+	return end;
+}
+
+function shellVariableEnd(command: string, start: number, powershell: boolean): number {
+	const body = start + 1;
+	if (command[body] === "{") {
+		const close = command.indexOf("}", body + 1);
+		return close < 0 ? command.length : close + 1;
+	}
+	const pattern = powershell ? /^(?:\w+(?::\w+)?|[?^$])/ : /^(?:[?*@#0-9]|\w+)/;
+	return body + (pattern.exec(command.slice(body))?.[0].length ?? 0);
+}
+
+function highlightShellCommand(command: string, theme: Theme, powershell: boolean): string {
 	let out = "";
 	let i = 0;
 	let expectCommand = true;
@@ -565,33 +589,14 @@ function highlightShellCommand(command: string, theme: Theme): string {
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
-			let j = i + 1;
-			while (j < len) {
-				if (ch === '"' && command[j] === "\\" && j + 1 < len) {
-					j += 2;
-					continue;
-				}
-				if (command[j] === ch) {
-					j++;
-					break;
-				}
-				j++;
-			}
+			const j = shellQuoteEnd(command, i, powershell);
 			out += theme.fg("syntaxVariable", command.slice(i, j));
 			expectCommand = false;
 			i = j;
 			continue;
 		}
 		if (ch === "$") {
-			let j = i + 1;
-			if (command[j] === "{") {
-				const close = command.indexOf("}", j + 1);
-				j = close >= 0 ? close + 1 : len;
-			} else if (j < len && /[?*@#0-9]/.test(command[j]!)) {
-				j++;
-			} else {
-				while (j < len && /[A-Za-z0-9_]/.test(command[j]!)) j++;
-			}
+			const j = shellVariableEnd(command, i, powershell);
 			out += theme.fg("syntaxFunction", command.slice(i, j));
 			expectCommand = false;
 			i = j;
@@ -714,6 +719,22 @@ function isWithinBase(rel: string): boolean {
 	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+const macPathRoots = new Map<string, string>();
+
+function pathForComparison(path: string): string {
+	if (process.platform !== "darwin") return path;
+	// macOS exposes these system directories both at / and under /private.
+	// Resolve only the shared prefix, once, so missing files still get a relative label.
+	const root = /^\/(?:etc|tmp|var)(?=\/|$)/.exec(path)?.[0];
+	if (!root) return path;
+	const cached = macPathRoots.get(root);
+	if (cached !== undefined) return cached + path.slice(root.length);
+	let canonical = root;
+	try { canonical = realpathSync(root); } catch { /* Keep the lexical prefix if the alias is unavailable. */ }
+	macPathRoots.set(root, canonical);
+	return canonical + path.slice(root.length);
+}
+
 function shortenPath(raw: string, cwd: string): string {
 	const cleaned = oneLine(raw);
 	if (!cleaned) return "";
@@ -721,15 +742,15 @@ function shortenPath(raw: string, cwd: string): string {
 		const rel = normalizeSlashes(cleaned).replace(/^\.\//, "");
 		return rel || ".";
 	}
-	const resolved = resolve(cleaned);
-	const relCwd = relative(cwd, resolved);
+	const resolved = pathForComparison(resolve(cleaned));
+	const relCwd = relative(pathForComparison(cwd), resolved);
 	if (relCwd === "") return ".";
 	if (isWithinBase(relCwd)) {
 		return normalizeSlashes(relCwd);
 	}
 	const home = homedir();
 	if (home) {
-		const relHome = relative(home, resolved);
+		const relHome = relative(pathForComparison(home), resolved);
 		if (relHome === "") return "~";
 		if (isWithinBase(relHome)) {
 			return `~/${normalizeSlashes(relHome)}`;
@@ -952,7 +973,7 @@ function renderSubject(
 		const cmdBudget = suffix ? maxWidth - visibleWidth(suffix) : maxWidth;
 		const styled = useSummary || primary === "…"
 			? theme.fg(useSummary ? "text" : "toolOutput", truncateToWidth(primary, cmdBudget, "…"))
-			: truncateToWidth(highlightShellCommand(primary, theme), cmdBudget, "…");
+			: truncateToWidth(highlightShellCommand(primary, theme, name === "powershell"), cmdBudget, "…");
 		return suffix ? styled + theme.fg("dim", suffix) : styled;
 	}
 
