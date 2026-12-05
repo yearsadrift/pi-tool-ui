@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,14 +29,14 @@ const result = (text, extra = {}) => ({ content: [{ type: "text", text }], detai
 const native = (name) => withBuiltInRenderers(name, session.getToolDefinition(name));
 const decorate = (name) => session.extensionRunner.resolveToolRenderers(name, () => native(name));
 
-function toolRow(name, args, { ui = { requestRender() {} }, definition = decorate(name), showImages = false, id = name } = {}) {
-	return new api.ToolExecutionComponent(name, id, args, { showImages }, definition, ui, paths.cwd);
+function toolRow(name, args, { ui = { requestRender() {} }, definition = decorate(name), showImages = false, id = name, cwd = paths.cwd } = {}) {
+	return new api.ToolExecutionComponent(name, id, args, { showImages }, definition, ui, cwd);
 }
 
-async function executeRow(name, args) {
+async function executeRow(name, args, options) {
 	const ctx = session.extensionRunner.createToolContext(name);
 	const result = await session.getToolDefinition(name).execute(name, args, undefined, undefined, ctx);
-	const row = toolRow(name, args);
+	const row = toolRow(name, args, options);
 	row.updateResult(result);
 	return row;
 }
@@ -107,6 +107,56 @@ test("native read links an @ reference to the file it opened", async (t) => {
 	const directory = toolRow("read", { path: "@" });
 	assert.match(plain(directory.render(100))[0], /read\s+\. /);
 	assert.ok(directory.render(100).join("\n").includes(pathToFileURL(paths.cwd).href));
+});
+
+test("macOS shows paths relative to cwd across the /tmp and /private/tmp aliases", { skip: process.platform !== "darwin" }, async (t) => {
+	const alias = await mkdtemp("/tmp/pi-tool-ui-");
+	t.after(() => rm(alias, { recursive: true, force: true }));
+	const physical = await realpath(alias);
+	assert.notEqual(alias, physical, "the test requires two spellings of the same directory");
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+	const name = "native résumé.txt";
+	await writeFile(join(alias, name), "MACOS-PATH-MARKER");
+	for (const [cwd, other] of [[alias, physical], [physical, alias]]) {
+		const path = join(other, name);
+		const row = await executeRow("read", { path }, { cwd });
+		const lines = row.render(100);
+		assert.ok(lines.join("\n").includes(pathToFileURL(path).href), "keep the original link target");
+		assert.match(plain(lines)[0], /read\s+native résumé\.txt\s+· 1 line/);
+		row.setExpanded(true);
+		assert.ok(plain(row.render(100)).some((line) => line.includes("MACOS-PATH-MARKER")));
+	}
+});
+
+test("PowerShell rows highlight Windows paths, escaped quotes and scoped variables without swallowing the pipeline", (t) => {
+	const spans = [];
+	const fg = api.Theme.prototype.fg;
+	t.mock.method(api.Theme.prototype, "fg", function (color, value) {
+		spans.push([color, value]);
+		return fg.call(this, color, value);
+	});
+	for (const argument of ['"C:\\Temp\\"', '"quote `"here`""', "'it''s'"]) {
+		spans.length = 0;
+		const command = `Write-Output ${argument} | ForEach-Object { $_ }; Write-Output $env:OS`;
+		const row = toolRow("powershell", { command });
+		row.updateResult(result("output"));
+		assert.ok(plain(row.render(150))[0].includes(command));
+		for (const span of [["syntaxVariable", argument], ["accent", "|"], ["text", "ForEach-Object"], ["syntaxFunction", "$env:OS"]]) {
+			assert.ok(spans.some(([color, value]) => color === span[0] && value === span[1]), JSON.stringify({ argument, missingSpan: span }));
+		}
+	}
+});
+
+test("native Windows PowerShell renders a path ending in a backslash and keeps the real output", { skip: process.platform !== "win32" }, async () => {
+	const command = 'Write-Output "C:\\Temp\\" | ForEach-Object { $_ }; Write-Output $env:OS';
+	const row = await executeRow("powershell", { command });
+	assert.match(plain(row.render(150))[0], /pwsh\s+Write-Output.*· 2 lines/);
+	row.setExpanded(true);
+	const output = plain(row.render(150));
+	assert.ok(output.includes("C:\\Temp\\"));
+	assert.ok(output.includes("Windows_NT"));
 });
 
 test("wide edit highlighting preserves graphemes and pairs dotted property renames", async (t) => {
