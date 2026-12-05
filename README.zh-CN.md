@@ -53,11 +53,7 @@
 | `PI_TOOL_UI_LANG` | `en`（默认）/ `zh` | `en` 使用英文短名与英文摘要（`read`、`3 lines`、`exit 1`）；`zh` 使用 8 列对齐的中文动作名（`读取文件`、`运行命令`）与中文摘要（`3 行`、`退出 1`）。 |
 | `PI_TOOL_UI_LABELS` | `raw` / `en` | 仅在 `zh` 模式下可选：保留英文短工具名（`read`、`bash`、`pwsh`），同时保持中文结果摘要。 |
 
-启用中文界面示例（写入 `~/.bashrc` 或 `~/.zshrc`）：
-
-```sh
-export PI_TOOL_UI_LANG=zh
-```
+启动 Pi 前，在 Bash/Zsh 中运行 `export PI_TOOL_UI_LANG=zh`，或在 PowerShell 中运行 `$env:PI_TOOL_UI_LANG = 'zh'`。改成 `en` 可切回英文。
 
 ---
 
@@ -81,7 +77,7 @@ export PI_TOOL_UI_LANG=zh
 
 | 维度 | 适配说明 |
 | --- | --- |
-| **宿主软件** | **Pi**（`@earendil-works/pi-coding-agent`）**1.6.1+**（已实测 **1.6.1 / 1.7.0**），基于原生 `pi.registerToolRenderer()` 与 `renderShell: "self"` |
+| **宿主软件** | **Pi**（`@earendil-works/pi-coding-agent`）**1.6.1+**，基于原生 `pi.registerToolRenderer()` 与 `renderShell: "self"`。[原生平台 CI](https://github.com/yearsadrift/pi-tool-ui/actions/workflows/compatibility.yml) 在 Windows、macOS 和 Linux 上测试 Pi 1.8.0。 |
 | **终端运行模式** | **Fullscreen**（鼠标点击单行展开、`Ctrl+O` 全局切换、原生滚动与 `Ctrl+End`）与 **Regular**（`Ctrl+O` 切换、终端原生回滚） |
 | **配色主题** | 全量使用 Pi 语义主题 token，自动适配 `dark`、`light`、`system` 及各类自定义主题 |
 | **导出与图片** | 兼容 `/export` HTML 导出（展开完整保留 `write` 内容与 `codemode` 脚本）；内联图片遵循 `terminal.showImages` 与 `images.blockImages` |
@@ -91,20 +87,43 @@ export PI_TOOL_UI_LANG=zh
 
 ## 安装
 
-在 Pi 1.6.1+ 环境中直接通过 GitHub 安装：
+先安装 [Pi 1.6.1 或更高版本](https://github.com/earendil-works/pi#getting-started)和 Git。以下是终端命令，不是在 Pi 对话里输入的命令。
+
+### Windows（PowerShell）
+
+在 Windows Terminal 中打开 PowerShell。如果 `git --version` 找不到 Git，先安装 [Git for Windows](https://gitforwindows.org/)，再重新打开终端。
+
+```powershell
+pi --version
+pi install 'git:github.com/yearsadrift/pi-tool-ui'
+pi list
+```
+
+如果 PowerShell 的执行策略阻止 `pi.ps1`，把以上命令里的 `pi` 换成 `pi.cmd` 即可。若 Pi 是在 **WSL 内**运行的，请在 WSL 终端里按 Linux 步骤安装。
+
+### macOS（Zsh）
+
+在 Terminal 或 iTerm2 中先运行 `git --version`。如果 macOS 提示安装 Xcode Command Line Tools，安装完成后再执行下面的命令。
 
 ```sh
+pi --version
 pi install git:github.com/yearsadrift/pi-tool-ui
+pi list
 ```
 
-也可以克隆到本地目录后安装：
+### Linux（Bash 或 Zsh）
+
+确认 `git --version` 可用；如果没有安装 Git，通过发行版的包管理器安装 `git`。
 
 ```sh
-git clone https://github.com/yearsadrift/pi-tool-ui.git
-pi install ./pi-tool-ui
+pi --version
+pi install git:github.com/yearsadrift/pi-tool-ui
+pi list
 ```
 
-安装完成后，在当前 Pi 会话中执行 `/reload` 即可生效。
+安装后启动 Pi，或在已打开的 Pi 会话里执行 `/reload`。`pi list` 应在用户包列表中显示 `git:github.com/yearsadrift/pi-tool-ui`。
+
+如果是为了本地开发，三个系统也都可以用 `git clone https://github.com/yearsadrift/pi-tool-ui.git` 克隆仓库，再从其父目录运行 `pi install ./pi-tool-ui`。Pi 会从原目录加载，请保留该目录，不要同时安装两种来源。
 
 - 若已安装其他修改同一批工具外观的 UI 扩展（如 `pi-tidy`、`pi-claude-code-ui`），建议在 `pi config` 中停用其中之一以避免渲染叠加。
 - 如希望 `Ctrl+O` 展开工具时不联动展开顶部启动帮助与资源列表，可在 Pi 配置中开启 `"quietStartup": true`。
@@ -121,6 +140,8 @@ npm run demo -- fullscreen
 npm run demo -- regular
 npm test
 ```
+
+联网运行 `npm run test:install` 可核验安装流程。它分别从 GitHub 和当前提交的本地克隆安装，验证 Pi 能加载插件，不会改动日常使用的 Pi 配置。
 
 ---
 
