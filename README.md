@@ -83,15 +83,15 @@ Set `export PI_TOOL_UI_LANG=zh` in Bash/Zsh or `$env:PI_TOOL_UI_LANG = 'zh'` in 
 
 ## Installation
 
-Install [Pi 1.6.1 or newer](https://github.com/earendil-works/pi#getting-started) and Git first. The same package works on Linux, macOS, and Windows—run the commands in your system shell (Bash, Zsh, or PowerShell), not inside Pi:
+Install [Pi 1.6.1 or newer](https://github.com/earendil-works/pi#getting-started) first. The same package works on Linux, macOS, and Windows—run the commands in your system shell (Bash, Zsh, or PowerShell), not inside Pi:
 
 ```sh
 pi --version
-pi install git:github.com/yearsadrift/pi-tool-ui
+pi install npm:@yearsadrift/pi-tool-ui
 pi list
 ```
 
-After installation, start Pi or run `/reload` in an open session. `pi list` should show `git:github.com/yearsadrift/pi-tool-ui` under user packages. (On Windows PowerShell, quote `'git:github.com/yearsadrift/pi-tool-ui'` if needed, or use `pi.cmd` if execution policy blocks `pi.ps1`.)
+After installation, start Pi or run `/reload` in an open session. `pi list` should show `npm:@yearsadrift/pi-tool-ui` under user packages. (On Windows PowerShell, quote `'npm:@yearsadrift/pi-tool-ui'` if needed, or use `pi.cmd` if execution policy blocks `pi.ps1`. To track the latest `main` commit directly from GitHub instead, use `pi install git:github.com/yearsadrift/pi-tool-ui`.)
 
 For local development, clone the repository with `git clone https://github.com/yearsadrift/pi-tool-ui.git` and run `pi install ./pi-tool-ui` from its parent directory. Pi loads the checkout in place; keep it at that path and do not install both sources at the same time.
 

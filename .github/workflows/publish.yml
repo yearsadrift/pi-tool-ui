@@ -1,0 +1,45 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish @yearsadrift/pi-tool-ui
+    if: github.repository == 'yearsadrift/pi-tool-ui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # checkout v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      # setup-node v6.5.0 (omit registry-url so npm 11.5.1+ uses OIDC Trusted Publishing directly)
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag v$TAG_VERSION does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+      - name: Install the Pi host
+        run: >-
+          npm install --global --ignore-scripts
+          @earendil-works/pi-coding-agent@1.8.0
+      - name: Run renderer tests
+        run: npm test
+      - name: Publish package via npm OIDC Trusted Publishing
+        run: npm publish --provenance --access public
