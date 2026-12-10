@@ -6,7 +6,7 @@
   },
   "license": "MIT",
   "type": "module",
-  "description": "Pi (@earendil-works/pi-coding-agent) plugin for clean, transparent, compact tool renderers with shell highlighting, accurate wide split diffs, smart error extraction, and bilingual EN/ZH UI",
+  "description": "Pi (@earendil-works/pi-coding-agent) plugin for clean, transparent, compact tool renderers with shell highlighting, accurate wide split diffs, and smart error extraction",
   "keywords": [
     "pi-package",
     "pi-coding-agent",

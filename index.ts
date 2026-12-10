@@ -57,24 +57,6 @@ const collapsedRawNames: Record<string, string> = {
 	source_check: "verify",
 	tool_search: "tools",
 };
-const collapsedChineseNames: Record<string, string> = {
-	read: "读取文件",
-	edit: "修改文件",
-	write: "写入文件",
-	ls: "查看目录",
-	bash: "运行命令",
-	powershell: "运行命令",
-	grep: "搜索内容",
-	ffgrep: "搜索内容",
-	find: "搜索文件",
-	fffind: "搜索文件",
-	codemode: "运行脚本",
-	tool_search: "查找工具",
-	web_search: "联网搜索",
-	fetch_content: "抓取网页",
-	get_search_content: "读取缓存",
-	source_check: "核查来源",
-};
 type RenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 type Line = (width: number) => string;
 
@@ -336,18 +318,13 @@ function durationColor(ms: number | undefined): ThemeColor {
 	return ms >= 5000 ? "warning" : "muted";
 }
 
-function isChineseUi(): boolean {
-	const lang = process.env.PI_TOOL_UI_LANG?.trim().toLowerCase();
-	return Boolean(lang && (lang === "zh" || lang.startsWith("zh-") || lang.startsWith("zh_") || lang === "chinese"));
-}
-
 function plural(n: number, singular: string, pluralForm = `${singular}s`): string {
 	return `${n} ${n === 1 ? singular : pluralForm}`;
 }
 
-function formatCharCount(chars: number, zh: boolean): string {
-	if (chars < 1000) return zh ? `${chars} 字` : `${chars} chars`;
-	return zh ? `${(chars / 1000).toFixed(1)}k 字` : `${(chars / 1000).toFixed(1)}k chars`;
+function formatCharCount(chars: number): string {
+	if (chars < 1000) return `${chars} chars`;
+	return `${(chars / 1000).toFixed(1)}k chars`;
 }
 
 function formatCost(cost: number): string {
@@ -467,14 +444,8 @@ function countTextLines(text: string): number {
 const mcpToolPattern = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
 const maxGenericToolNameWidth = 18;
 
-function useRawToolLabels(): boolean {
-	const mode = process.env.PI_TOOL_UI_LABELS?.trim().toLowerCase();
-	return mode === "raw" || mode === "en";
-}
-
 function displayToolName(name: string): string {
-	const useChineseLabel = isChineseUi() && !useRawToolLabels();
-	const alias = useChineseLabel ? collapsedChineseNames[name] : collapsedRawNames[name];
+	const alias = collapsedRawNames[name];
 	if (alias) return alias;
 	const mcpMatch = name.match(mcpToolPattern);
 	const formatted = mcpMatch ? `${mcpMatch[1]}:${mcpMatch[2]}` : name;
@@ -690,7 +661,7 @@ function renderGenericSubject(args: Record<string, unknown> | undefined, cwd: st
 	return keepExtra ? rendered + theme.fg("dim", extra) : rendered;
 }
 
-function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[number] | undefined, cwd: string, zh: boolean): string {
+function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[number] | undefined, cwd: string): string {
 	if (!call) return "";
 	const name = oneLine(call.name);
 	if (!name) return "";
@@ -704,7 +675,7 @@ function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[numbe
 			const cmdInfo = formatShellCommand(parsed.command);
 			const command = cmdInfo.text
 				? (cmdInfo.extraLines > 0
-					? `${cmdInfo.text} (+${zh ? `${cmdInfo.extraLines} 行` : plural(cmdInfo.extraLines, "line")})`
+					? `${cmdInfo.text} (+${plural(cmdInfo.extraLines, "line")})`
 					: cmdInfo.text)
 				: "";
 			const rawFilePath = typeof parsed.file_path === "string"
@@ -995,18 +966,17 @@ function renderSubject(
 	}
 
 	if (name === "bash" || name === "powershell") {
-		const zh = isChineseUi();
 		const parsedCmd = formatShellCommand(args?.command);
 		const rawCmd = parsedCmd.text;
 		const invalidCmd = isInvalidStringArg(args?.command);
 		const summary = oneLine(args?.displaySummary);
 		const useSummary = Boolean(summary) && (!preferRawCommand || !rawCmd);
 		if (!useSummary && invalidCmd) {
-			return theme.fg("error", truncateToWidth(zh ? "[无效参数]" : "[invalid arg]", maxWidth, "…"));
+			return theme.fg("error", truncateToWidth("[invalid arg]", maxWidth, "…"));
 		}
 		const primary = (useSummary ? summary : rawCmd) || summary || "…";
 		const extraLines = !useSummary && parsedCmd.extraLines > 0
-			? ` (+${zh ? `${parsedCmd.extraLines} 行` : plural(parsedCmd.extraLines, "line")})`
+			? ` (+${plural(parsedCmd.extraLines, "line")})`
 			: "";
 		const timeout = typeof args?.timeout === "number" ? ` · ${args.timeout}s` : "";
 		let suffix = "";
@@ -1024,15 +994,13 @@ function renderSubject(
 	}
 
 	if (name === "codemode") {
-		const zh = isChineseUi();
-		const label = codemodeLabel || inferCodemodeTools(args?.code) || (zh ? "脚本" : "script");
+		const label = codemodeLabel || inferCodemodeTools(args?.code) || "script";
 		return styleCodemodeLabel(label, maxWidth, theme);
 	}
 
 	if (name === "tool_search") {
-		const zh = isChineseUi();
 		if (isInvalidStringArg(args?.query)) {
-			return theme.fg("error", truncateToWidth(zh ? "[无效参数]" : "[invalid arg]", maxWidth, "…"));
+			return theme.fg("error", truncateToWidth("[invalid arg]", maxWidth, "…"));
 		}
 		const query = oneLine(args?.query);
 		return query ? theme.fg("syntaxVariable", truncateToWidth(`"${query}"`, maxWidth, "…")) : theme.fg("dim", "…");
@@ -1088,7 +1056,7 @@ function renderSubject(
 
 	const rawPathArg = args?.file_path ?? args?.path;
 	const invalidPath = isInvalidStringArg(rawPathArg);
-	const invalidArgText = isChineseUi() ? "[无效参数]" : "[invalid arg]";
+	const invalidArgText = "[invalid arg]";
 	if (name === "read") {
 		if (invalidPath) return theme.fg("error", truncateToWidth(invalidArgText, maxWidth, "…"));
 		const target = typeof rawPathArg === "string" ? resolveReadTarget(rawPathArg, cwd) : undefined;
@@ -1258,12 +1226,11 @@ function fullOutputDetail(
 	color: ThemeColor,
 	path: string,
 	cwd: string,
-	zh = isChineseUi(),
 ): Line {
 	const target = resolveToolTarget(path, cwd);
 	const url = pathToFileLink(target);
 	const display = target ? shortenPath(target, cwd) : shortenPath(path, cwd);
-	const notice = zh ? `截断 · 全文 ${display}` : `truncated · full ${display}`;
+	const notice = `truncated · full ${display}`;
 	return detailLine(theme, preview, color, notice, url);
 }
 
@@ -1274,7 +1241,6 @@ function buildCodemodeLines(
 	theme: Theme,
 	row: RowState,
 ): Line[] {
-	const zh = isChineseUi();
 	const details = result.details as ResultDetails | undefined;
 	const calls = Array.isArray(details?.calls) ? details.calls : [];
 	const errors = calls.filter((call) => call.status === "error");
@@ -1301,31 +1267,31 @@ function buildCodemodeLines(
 
 	const metrics: MetricSegment[] = [];
 	if (calls.length > 0) {
-		metrics.push({ text: zh ? `${calls.length} 次` : plural(calls.length, "call"), color: "muted", priority: 1 });
+		metrics.push({ text: plural(calls.length, "call"), color: "muted", priority: 1 });
 	}
 	if (issue) {
-		metrics.push({ text: zh ? "脚本失败" : "script failed", color: "error", priority: 0 });
+		metrics.push({ text: "script failed", color: "error", priority: 0 });
 	} else {
 		if (hasNestedError) {
-			metrics.push({ text: zh ? `${errors.length} 失败` : `${errors.length} failed`, color: "error", priority: 0 });
+			metrics.push({ text: `${errors.length} failed`, color: "error", priority: 0 });
 		}
 		if (context.isPartial) {
 			const active = oneLine(running.at(-1)?.name);
 			metrics.push({
-				text: active ? (zh ? `正在执行 ${active}` : `running ${active}`) : (zh ? "运行中" : "running"),
+				text: active ? `running ${active}` : "running",
 				color: activeColor,
 				priority: 1,
 			});
 		}
 		if (cancelled > 0) {
-			metrics.push({ text: zh ? `${cancelled} 取消` : `${cancelled} cancelled`, color: "warning", priority: 0 });
+			metrics.push({ text: `${cancelled} cancelled`, color: "warning", priority: 0 });
 		}
 		if (!hasNestedError && !context.isPartial && cancelled === 0 && calls.length === 0) {
-			metrics.push({ text: zh ? "完成" : "done", color: "dim", priority: 1 });
+			metrics.push({ text: "done", color: "dim", priority: 1 });
 		}
 	}
 	if (!issue && imageCount > 0) {
-		metrics.push({ text: zh ? `${imageCount} 图` : plural(imageCount, "img"), color: "syntaxVariable", priority: 1 });
+		metrics.push({ text: plural(imageCount, "img"), color: "syntaxVariable", priority: 1 });
 	}
 	const costText = formatCost(totalCost);
 	if (costText) {
@@ -1350,24 +1316,24 @@ function buildCodemodeLines(
 	if (issue) {
 		const rawError = scriptError?.replace(/^Script error:\s*/, "") ?? blocks.at(-1);
 		const firstLine = rawError?.split(/\r?\n/).map(oneLine).find(Boolean);
-		const message = firstLine || nestedError || (zh ? "脚本执行失败" : "Script execution failed");
+		const message = firstLine || nestedError || "Script execution failed";
 		lines.push(
 			details?.fullOutputPath
-				? fullOutputDetail(theme, message, "error", details.fullOutputPath, context.cwd, zh)
+				? fullOutputDetail(theme, message, "error", details.fullOutputPath, context.cwd)
 				: detailLine(theme, message, "error"),
 		);
 	} else if (hasNestedError) {
-		const message = nestedError || (zh ? `${errors.length} 个子调用失败` : `${plural(errors.length, "nested call")} failed`);
+		const message = nestedError || `${plural(errors.length, "nested call")} failed`;
 		lines.push(
 			details?.fullOutputPath
-				? fullOutputDetail(theme, message, "error", details.fullOutputPath, context.cwd, zh)
+				? fullOutputDetail(theme, message, "error", details.fullOutputPath, context.cwd)
 				: detailLine(theme, message, "error"),
 		);
 	} else if (details?.fullOutputPath) {
-		const tail = oneLine(blocks.at(-1)?.split(/\r?\n/).filter(Boolean).at(-1)) || (zh ? `${calls.length} 个子调用` : plural(calls.length, "call"));
-		lines.push(fullOutputDetail(theme, tail, "toolOutput", details.fullOutputPath, context.cwd, zh));
+		const tail = oneLine(blocks.at(-1)?.split(/\r?\n/).filter(Boolean).at(-1)) || plural(calls.length, "call");
+		lines.push(fullOutputDetail(theme, tail, "toolOutput", details.fullOutputPath, context.cwd));
 	} else if (animating) {
-		const activePreview = formatNestedCallPreview(running.at(-1), context.cwd, zh);
+		const activePreview = formatNestedCallPreview(running.at(-1), context.cwd);
 		if (activePreview) {
 			lines.push(detailLine(theme, activePreview, "toolOutput"));
 		}
@@ -1387,7 +1353,6 @@ function buildToolLines(
 	genericFallback: boolean,
 	row: RowState,
 ): Line[] {
-	const zh = isChineseUi();
 	const shell = name === "bash" || name === "powershell";
 	const details = result.details as ResultDetails | undefined;
 	const isError = Boolean(result.isError || context.isError || (webAccess && !context.isPartial && typeof details?.error === "string" && details.error));
@@ -1460,10 +1425,10 @@ function buildToolLines(
 	const duration = animating ? formatLiveElapsed(elapsedMs ?? 0) : formatDuration(context.durationMs);
 
 	if (isError) {
-		if (exitCode) metrics.push({ text: zh ? `退出 ${exitCode}` : `exit ${exitCode}`, color: "error", priority: 0 });
-		else if (timeoutDuration) metrics.push({ text: zh ? `超时 ${timeoutDuration}` : `timeout ${timeoutDuration}`, color: "error", priority: 0 });
-		else if (shellAborted) metrics.push({ text: zh ? "已中止" : "aborted", color: "error", priority: 0 });
-		else if (shellTerminated) metrics.push({ text: zh ? "异常终止" : "terminated", color: "error", priority: 0 });
+		if (exitCode) metrics.push({ text: `exit ${exitCode}`, color: "error", priority: 0 });
+		else if (timeoutDuration) metrics.push({ text: `timeout ${timeoutDuration}`, color: "error", priority: 0 });
+		else if (shellAborted) metrics.push({ text: "aborted", color: "error", priority: 0 });
+		else if (shellTerminated) metrics.push({ text: "terminated", color: "error", priority: 0 });
 	} else if (context.isPartial) {
 		if (webAccess) {
 			const phase = details?.phase;
@@ -1471,79 +1436,75 @@ function buildToolLines(
 				? ` ${Math.round(details.progress * 100)}%`
 				: "";
 			if (phase === "curating" || phase === "waiting-for-approval" || phase === "curator-fallback") {
-				metrics.push({ text: zh ? "等待确认" : "awaiting approval", color: "warning", priority: 0 });
+				metrics.push({ text: "awaiting approval", color: "warning", priority: 0 });
 			} else if (phase === "generating-summary") {
-				metrics.push({ text: zh ? "生成摘要" : "summarizing", color: activeColor, priority: 1 });
+				metrics.push({ text: "summarizing", color: activeColor, priority: 1 });
 			} else if (name === "fetch_content") {
-				metrics.push({ text: zh ? `抓取中${pct}` : `fetching${pct}`, color: activeColor, priority: 1 });
+				metrics.push({ text: `fetching${pct}`, color: activeColor, priority: 1 });
 			} else if (name === "web_search") {
-				metrics.push({ text: zh ? `搜索中${pct}` : `searching${pct}`, color: activeColor, priority: 1 });
+				metrics.push({ text: `searching${pct}`, color: activeColor, priority: 1 });
 			} else {
-				metrics.push({ text: zh ? "运行中" : "running", color: activeColor, priority: 1 });
+				metrics.push({ text: "running", color: activeColor, priority: 1 });
 			}
 		} else {
-			metrics.push({ text: zh ? "运行中" : "running", color: activeColor, priority: 1 });
+			metrics.push({ text: "running", color: activeColor, priority: 1 });
 			if (shell && contentLines.length > 0 && !(contentLines.length === 1 && contentLines[0] === "(no output)")) {
-				metrics.push({ text: zh ? `${contentLines.length} 行` : plural(contentLines.length, "line"), color: "syntaxVariable", priority: 1 });
+				metrics.push({ text: plural(contentLines.length, "line"), color: "syntaxVariable", priority: 1 });
 			}
 		}
 	} else if (name === "read") {
 		if (image) {
-			metrics.push({ text: `${zh ? "图片" : "image"} ${oneLine(image.mimeType)}`, color: "syntaxVariable", priority: 1 });
+			metrics.push({ text: `image ${oneLine(image.mimeType)}`, color: "syntaxVariable", priority: 1 });
 		} else if (details?.truncation?.firstLineExceedsLimit) {
-			metrics.push({ text: zh ? "首行超限" : "first line too long", color: "warning", priority: 0 });
+			metrics.push({ text: "first line too long", color: "warning", priority: 0 });
 		} else if (details?.truncation?.truncated && details.truncation.outputLines && details.truncation.totalLines) {
 			metrics.push({
-				text: zh
-					? `${details.truncation.outputLines}/${details.truncation.totalLines} 行`
-					: `${details.truncation.outputLines}/${details.truncation.totalLines} lines`,
+				text: `${details.truncation.outputLines}/${details.truncation.totalLines} lines`,
 				color: "muted",
 				priority: 1,
 			});
 		} else {
 			const readInfo = stripReadPaginationFooter(rawText);
 			if (readInfo.body.length === 0) {
-				metrics.push({ text: zh ? "空文件" : "empty file", color: "dim", priority: 1 });
+				metrics.push({ text: "empty file", color: "dim", priority: 1 });
 			} else {
 				const count = countTextLines(readInfo.body);
 				const whitespaceOnly = readInfo.body.trim().length === 0;
 				metrics.push({
-					text: whitespaceOnly
-						? (zh ? `${count} 空行` : plural(count, "blank line"))
-						: (zh ? `${count} 行` : plural(count, "line")),
+					text: whitespaceOnly ? plural(count, "blank line") : plural(count, "line"),
 					color: whitespaceOnly ? "dim" : "muted",
 					priority: 1,
 				});
 			}
 			if (readInfo.totalLines) {
-				metrics.push({ text: zh ? `共 ${readInfo.totalLines} 行` : `${readInfo.totalLines} total`, color: "dim", priority: 2 });
+				metrics.push({ text: `${readInfo.totalLines} total`, color: "dim", priority: 2 });
 			} else if (readInfo.moreLines) {
-				metrics.push({ text: zh ? "可续读" : "more", color: "accent", priority: 2 });
+				metrics.push({ text: "more", color: "accent", priority: 2 });
 			}
 		}
 		if (truncated && !fullOutputPath && !details?.truncation?.firstLineExceedsLimit) {
-			metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		}
 	} else if (name === "edit") {
 		const counts = countDiffLines(details?.diff);
 		if (counts) {
 			if (counts.added > 0) metrics.push({ text: `+${counts.added}`, color: "toolDiffAdded", priority: 0 });
 			if (counts.removed > 0) metrics.push({ text: `−${counts.removed}`, color: "toolDiffRemoved", priority: 0 });
-			if (counts.added === 0 && counts.removed === 0) metrics.push({ text: zh ? "无变更" : "no changes", color: "dim", priority: 1 });
+			if (counts.added === 0 && counts.removed === 0) metrics.push({ text: "no changes", color: "dim", priority: 1 });
 		} else {
-			metrics.push({ text: zh ? "已修改" : "edited", color: "muted", priority: 1 });
+			metrics.push({ text: "edited", color: "muted", priority: 1 });
 		}
 		if (Array.isArray(args?.edits) && args.edits.length > 1) {
-			metrics.push({ text: zh ? `${args.edits.length} 处` : plural(args.edits.length, "edit"), color: "dim", priority: 2 });
+			metrics.push({ text: plural(args.edits.length, "edit"), color: "dim", priority: 2 });
 		}
 	} else if (name === "write") {
 		if (typeof args?.content === "string") {
 			const writeLines = countTextLines(args.content);
 			const bytes = Buffer.byteLength(args.content, "utf8");
-			metrics.push({ text: zh ? `${writeLines} 行` : plural(writeLines, "line"), color: "muted", priority: 1 });
+			metrics.push({ text: plural(writeLines, "line"), color: "muted", priority: 1 });
 			if (bytes >= 1024) metrics.push({ text: formatBytes(bytes), color: "syntaxVariable", priority: 2 });
 		} else {
-			metrics.push({ text: zh ? "已写入" : "written", color: "muted", priority: 1 });
+			metrics.push({ text: "written", color: "muted", priority: 1 });
 		}
 	} else if (searchTools.has(name)) {
 		const find = name === "find" || name === "fffind";
@@ -1553,105 +1514,102 @@ function buildToolLines(
 			: (find ? contentLines.length : countGrepMatches(contentLines));
 		const empty = !contentLines.length || total === 0 ||
 			((fffSearch || contentLines.length === 1) && noMatches.test(contentLines[0]!));
-		const summary = empty
-			? (find ? (zh ? "无匹配文件" : "no files") : (zh ? "无匹配" : "no matches"))
-			: typeof total === "number" && Number.isSafeInteger(total) && total > 0
-				? (find
-					? (zh ? `找到 ${total} 个文件` : plural(total, "file"))
-					: (zh ? `${total} 处匹配` : plural(total, "match", "matches")))
-				: (find ? (zh ? "有结果" : "found") : (zh ? "有匹配" : "matched"));
+		let summary: string;
+		if (empty) {
+			summary = find ? "no files" : "no matches";
+		} else if (typeof total === "number" && Number.isSafeInteger(total) && total > 0) {
+			summary = find ? plural(total, "file") : plural(total, "match", "matches");
+		} else {
+			summary = find ? "found" : "matched";
+		}
 		metrics.push({ text: summary, color: empty ? "dim" : "muted", priority: 1 });
 		if (fffSearch) {
-			if (oneLine(args?.cursor)) metrics.push({ text: zh ? "续页" : "next page", color: "accent", priority: 2 });
+			if (oneLine(args?.cursor)) metrics.push({ text: "next page", color: "accent", priority: 2 });
 			const notice = lines.at(-1) ?? "";
-			if (lines[0] === "[0 exact matches. Maybe you meant this?]") metrics.push({ text: zh ? "近似匹配" : "fuzzy", color: "warning", priority: 0 });
-			if (notice.startsWith("[Invalid regex:")) metrics.push({ text: zh ? "正则回退" : "literal fallback", color: "warning", priority: 0 });
+			if (lines[0] === "[0 exact matches. Maybe you meant this?]") metrics.push({ text: "fuzzy", color: "warning", priority: 0 });
+			if (notice.startsWith("[Invalid regex:")) metrics.push({ text: "literal fallback", color: "warning", priority: 0 });
 			if (notice.startsWith("[Query ") && notice.includes("produced only weak scattered fuzzy matches.")) {
-				metrics.push({ text: zh ? "弱匹配" : "weak match", color: "warning", priority: 0 });
+				metrics.push({ text: "weak match", color: "warning", priority: 0 });
 			}
 			if (notice.startsWith("[") && /Continue with cursor="[^"]+"|cursor="[^"]+" to continue/.test(notice)) {
-				metrics.push({ text: zh ? "可翻页" : "more", color: "accent", priority: 2 });
+				metrics.push({ text: "more", color: "accent", priority: 2 });
 			}
 		}
 		const limitReached = details?.matchLimitReached ?? details?.resultLimitReached;
 		if (typeof limitReached === "number" && limitReached > 0 && !fullOutputPath) {
-			metrics.push({ text: zh ? `上限 ${limitReached}` : `limit ${limitReached}`, color: "warning", priority: 0 });
+			metrics.push({ text: `limit ${limitReached}`, color: "warning", priority: 0 });
 		} else if (truncated && !fullOutputPath) {
-			metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		}
 	} else if (name === "tool_search") {
 		const loaded = Array.isArray(details?.loaded) ? details.loaded.length : undefined;
 		if (typeof loaded === "number") {
 			metrics.push({
-				text: loaded === 0 ? (zh ? "无匹配" : "no match") : (zh ? `加载 ${loaded} 个工具` : `loaded ${loaded}`),
+				text: loaded === 0 ? "no match" : `loaded ${loaded}`,
 				color: loaded === 0 ? "dim" : "syntaxVariable",
 				priority: 1,
 			});
 		} else {
 			const empty = contentLines.length === 0 || /^No matching tools/i.test(contentLines[0]!);
-			metrics.push({ text: empty ? (zh ? "无匹配" : "no match") : (zh ? "已加载" : "loaded"), color: empty ? "dim" : "muted", priority: 1 });
+			metrics.push({ text: empty ? "no match" : "loaded", color: empty ? "dim" : "muted", priority: 1 });
 		}
 	} else if (name === "web_search") {
 		if (typeof details?.queryCount === "number" && (details.queryCount > 1 || searchAllFailed)) {
 			const okQueries = details.successfulQueries ?? details.queryCount;
 			const queryColor: ThemeColor = searchAllFailed ? "error" : searchPartialFailed ? "warning" : "dim";
 			const queryPriority: 0 | 2 = searchAllFailed || searchPartialFailed ? 0 : 2;
-			metrics.push({ text: zh ? `${okQueries}/${details.queryCount} 组` : `${okQueries}/${details.queryCount} queries`, color: queryColor, priority: queryPriority });
+			metrics.push({ text: `${okQueries}/${details.queryCount} queries`, color: queryColor, priority: queryPriority });
 		}
 		if (typeof details?.totalResults === "number") {
 			metrics.push({
-				text: details.totalResults > 0
-					? (zh ? `${details.totalResults} 来源` : plural(details.totalResults, "source"))
-					: (zh ? "无结果" : "no results"),
+				text: details.totalResults > 0 ? plural(details.totalResults, "source") : "no results",
 				color: details.totalResults > 0 ? "syntaxVariable" : "dim",
 				priority: 1,
 			});
 		} else {
-			metrics.push({ text: contentLines.length > 0 ? (zh ? "已完成" : "done") : (zh ? "无结果" : "no results"), color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
+			metrics.push({ text: contentLines.length > 0 ? "done" : "no results", color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
 		}
-		if (details?.summary?.text) metrics.push({ text: zh ? "已摘要" : "summarized", color: "accent", priority: 2 });
-		if (details?.curated) metrics.push({ text: zh ? "已精选" : "curated", color: "accent", priority: 2 });
+		if (details?.summary?.text) metrics.push({ text: "summarized", color: "accent", priority: 2 });
+		if (details?.curated) metrics.push({ text: "curated", color: "accent", priority: 2 });
 		if (details?.fetchId && details.fetchUrls?.length) {
-			metrics.push({ text: zh ? `抓取 ${details.fetchUrls.length} 页` : `fetched ${details.fetchUrls.length}`, color: "muted", priority: 2 });
+			metrics.push({ text: `fetched ${details.fetchUrls.length}`, color: "muted", priority: 2 });
 		}
 	} else if (name === "fetch_content") {
 		if (details?.urlCount === 1 && !fetchAllFailed) {
 			if (typeof details.totalChars === "number") {
-				metrics.push({ text: formatCharCount(details.totalChars, zh), color: "muted", priority: 1 });
+				metrics.push({ text: formatCharCount(details.totalChars), color: "muted", priority: 1 });
 			}
 			const imgCount = details.imageCount ?? (details.hasImage ? 1 : 0);
-			if (imgCount > 0) metrics.push({ text: zh ? `${imgCount} 图` : plural(imgCount, "img"), color: "syntaxVariable", priority: 1 });
-			if (details.truncated) metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			if (imgCount > 0) metrics.push({ text: plural(imgCount, "img"), color: "syntaxVariable", priority: 1 });
+			if (details.truncated) metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		} else if (typeof details?.urlCount === "number") {
 			if (typeof details.successful === "number") {
 				const pageColor: ThemeColor = fetchAllFailed ? "error" : fetchPartialFailed ? "warning" : "muted";
 				const pagePriority: 0 | 1 = fetchAllFailed || fetchPartialFailed ? 0 : 1;
-				metrics.push({ text: zh ? `${details.successful}/${details.urlCount} 页` : `${details.successful}/${details.urlCount} pages`, color: pageColor, priority: pagePriority });
+				metrics.push({ text: `${details.successful}/${details.urlCount} pages`, color: pageColor, priority: pagePriority });
 			} else {
-				metrics.push({ text: zh ? `${details.urlCount} 页` : plural(details.urlCount, "page"), color: "muted", priority: 1 });
+				metrics.push({ text: plural(details.urlCount, "page"), color: "muted", priority: 1 });
 			}
 		} else {
-			metrics.push({ text: contentLines.length > 0 ? (zh ? "已抓取" : "fetched") : (zh ? "无内容" : "no content"), color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
+			metrics.push({ text: contentLines.length > 0 ? "fetched" : "no content", color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
 		}
 	} else if (name === "get_search_content") {
 		if (typeof details?.matchCount === "number") {
 			metrics.push({
-				text: details.matchCount > 0
-					? (zh ? `${details.matchCount} 处匹配` : plural(details.matchCount, "match", "matches"))
-					: (zh ? "无匹配" : "no matches"),
+				text: details.matchCount > 0 ? plural(details.matchCount, "match", "matches") : "no matches",
 				color: details.matchCount > 0 ? "syntaxVariable" : "dim",
 				priority: 1,
 			});
 		} else if (typeof details?.resultCount === "number") {
-			metrics.push({ text: zh ? `${details.resultCount} 条结果` : plural(details.resultCount, "result"), color: "muted", priority: 1 });
+			metrics.push({ text: plural(details.resultCount, "result"), color: "muted", priority: 1 });
 		} else if (typeof details?.contentLength === "number") {
-			metrics.push({ text: formatCharCount(details.contentLength, zh), color: "muted", priority: 1 });
+			metrics.push({ text: formatCharCount(details.contentLength), color: "muted", priority: 1 });
 		} else {
-			metrics.push({ text: contentLines.length > 0 ? (zh ? "已读取" : "read") : (zh ? "无内容" : "no content"), color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
+			metrics.push({ text: contentLines.length > 0 ? "read" : "no content", color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
 		}
-		if (details?.nextOffset !== undefined) metrics.push({ text: zh ? "可翻页" : "more", color: "accent", priority: 2 });
+		if (details?.nextOffset !== undefined) metrics.push({ text: "more", color: "accent", priority: 2 });
 	} else if (name === "source_check") {
-		metrics.push({ text: contentLines.length > 0 ? (zh ? "已核查" : "verified") : (zh ? "无结果" : "no results"), color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
+		metrics.push({ text: contentLines.length > 0 ? "verified" : "no results", color: contentLines.length > 0 ? "muted" : "dim", priority: 1 });
 	} else if (name === "ls") {
 		const limit = details?.entryLimitReached;
 		// Pi has counted complete entries, including filenames that span multiple lines.
@@ -1660,35 +1618,35 @@ function buildToolLines(
 		const count = hasLimitFooter ? limit : contentLines.length;
 		const empty = !limit && !details?.truncation?.truncated &&
 			(count === 0 || rawText.trim() === "(empty directory)");
-		metrics.push({ text: empty ? (zh ? "空目录" : "empty dir") : (zh ? `${count} 项` : plural(count, "item")), color: empty ? "dim" : "muted", priority: 1 });
+		metrics.push({ text: empty ? "empty dir" : plural(count, "item"), color: empty ? "dim" : "muted", priority: 1 });
 		if (typeof details?.entryLimitReached === "number" && details.entryLimitReached > 0 && !fullOutputPath) {
-			metrics.push({ text: zh ? `上限 ${details.entryLimitReached}` : `limit ${details.entryLimitReached}`, color: "warning", priority: 0 });
+			metrics.push({ text: `limit ${details.entryLimitReached}`, color: "warning", priority: 0 });
 		} else if (truncated && !fullOutputPath) {
-			metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		}
 	} else if (shell) {
 		if (details?.truncation?.truncated && details.truncation.totalLines) {
-			metrics.push({ text: zh ? `${details.truncation.totalLines} 行` : plural(details.truncation.totalLines, "line"), color: "muted", priority: 1 });
+			metrics.push({ text: plural(details.truncation.totalLines, "line"), color: "muted", priority: 1 });
 		} else if (contentLines.length > 0 && !(contentLines.length === 1 && contentLines[0] === "(no output)")) {
-			metrics.push({ text: zh ? `${contentLines.length} 行` : plural(contentLines.length, "line"), color: "muted", priority: 1 });
+			metrics.push({ text: plural(contentLines.length, "line"), color: "muted", priority: 1 });
 		} else {
-			metrics.push({ text: zh ? "无输出" : "no output", color: "dim", priority: 1 });
+			metrics.push({ text: "no output", color: "dim", priority: 1 });
 		}
 		if (truncated && !fullOutputPath && !fullOutputError) {
-			metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		}
 	} else if (genericFallback) {
 		const imageCount = result.content.filter((block) => block.type === "image").length;
 		if (contentLines.length > 0) {
-			metrics.push({ text: zh ? `${contentLines.length} 行` : plural(contentLines.length, "line"), color: "muted", priority: 1 });
+			metrics.push({ text: plural(contentLines.length, "line"), color: "muted", priority: 1 });
 		} else if (imageCount === 0) {
-			metrics.push({ text: zh ? "无输出" : "no output", color: "dim", priority: 1 });
+			metrics.push({ text: "no output", color: "dim", priority: 1 });
 		}
 		if (imageCount > 0) {
-			metrics.push({ text: zh ? `${imageCount} 图` : plural(imageCount, "img"), color: "syntaxVariable", priority: 1 });
+			metrics.push({ text: plural(imageCount, "img"), color: "syntaxVariable", priority: 1 });
 		}
 		if (truncated && !fullOutputPath) {
-			metrics.push({ text: zh ? "截断" : "truncated", color: "warning", priority: 0 });
+			metrics.push({ text: "truncated", color: "warning", priority: 0 });
 		}
 	}
 
@@ -1727,18 +1685,18 @@ function buildToolLines(
 	}
 
 	if (isError) {
-		const errText = oneLine(details?.error) || preview || (zh ? "执行失败" : "Execution failed");
+		const errText = oneLine(details?.error) || preview || "Execution failed";
 		if (typeof fullOutputPath === "string" && fullOutputPath) {
-			out.push(fullOutputDetail(theme, errText, "error", fullOutputPath, context.cwd, zh));
+			out.push(fullOutputDetail(theme, errText, "error", fullOutputPath, context.cwd));
 		} else if (fullOutputError) {
-			out.push(detailLine(theme, errText, "error", zh ? `截断 · 保存失败 ${oneLine(fullOutputError)}` : `truncated · save failed ${oneLine(fullOutputError)}`));
+			out.push(detailLine(theme, errText, "error", `truncated · save failed ${oneLine(fullOutputError)}`));
 		} else {
-			out.push(detailLine(theme, errText, "error", truncated ? (zh ? "截断" : "truncated") : ""));
+			out.push(detailLine(theme, errText, "error", truncated ? "truncated" : ""));
 		}
 	} else if (typeof fullOutputPath === "string" && fullOutputPath) {
-		out.push(fullOutputDetail(theme, preview || (zh ? "输出已截断" : "Output truncated"), context.isPartial ? "warning" : "toolOutput", fullOutputPath, context.cwd, zh));
+		out.push(fullOutputDetail(theme, preview || "Output truncated", context.isPartial ? "warning" : "toolOutput", fullOutputPath, context.cwd));
 	} else if (fullOutputError) {
-		out.push(detailLine(theme, preview || (zh ? "输出已截断" : "Output truncated"), "toolOutput", zh ? `截断 · 保存失败 ${oneLine(fullOutputError)}` : `truncated · save failed ${oneLine(fullOutputError)}`));
+		out.push(detailLine(theme, preview || "Output truncated", "toolOutput", `truncated · save failed ${oneLine(fullOutputError)}`));
 	} else if (allFailed || partialFailed) {
 		const failReason = oneLine(details?.error) || preview;
 		if (failReason) {
@@ -1747,27 +1705,27 @@ function buildToolLines(
 	} else if (details?.imageUnsupportedByModel) {
 		out.push(detailLine(
 			theme,
-			`${zh ? "图片" : "image"} ${oneLine(image?.mimeType) || "image"}`,
+			`image ${oneLine(image?.mimeType) || "image"}`,
 			"muted",
-			zh ? `模型不支持图片 · ${oneLine(details.imageUnsupportedByModel)}` : `model does not support images · ${oneLine(details.imageUnsupportedByModel)}`,
+			`model does not support images · ${oneLine(details.imageUnsupportedByModel)}`,
 		));
 	} else if (details?.truncation?.firstLineExceedsLimit) {
-		out.push(detailLine(theme, preview || (zh ? "首行超出大小限制" : "First line exceeds size limit"), "warning", zh ? "截断" : "truncated"));
+		out.push(detailLine(theme, preview || "First line exceeds size limit", "warning", "truncated"));
 	} else if (context.isPartial && webAccess && (details?.curatorUrl || details?.phase === "curator-fallback")) {
 		const hintParts: string[] = [];
 		const shortcut = oneLine(details.shortcut);
-		if (shortcut) hintParts.push(zh ? `${shortcut} 重开` : `${shortcut} reopen`);
+		if (shortcut) hintParts.push(`${shortcut} reopen`);
 		if (typeof details.timeoutSeconds === "number" && details.timeoutSeconds > 0) {
-			hintParts.push(zh ? `${details.timeoutSeconds}s 后自动提交` : `auto-submit in ${details.timeoutSeconds}s`);
+			hintParts.push(`auto-submit in ${details.timeoutSeconds}s`);
 		}
 		const curatorUrl = oneLine(details.curatorUrl);
 		const openErr = oneLine(details.browserOpenError);
 		if (openErr) {
 			const body = curatorUrl ? `${curatorUrl} (${openErr})` : openErr;
-			const notice = hintParts.join(" · ") || (zh ? "浏览器打开失败" : "browser open failed");
+			const notice = hintParts.join(" · ") || "browser open failed";
 			out.push(detailLine(theme, body, "warning", notice, curatorUrl ? buildWebLink(curatorUrl) : undefined));
 		} else if (curatorUrl) {
-			const notice = hintParts.join(" · ") || (zh ? "浏览器中确认" : "review in browser");
+			const notice = hintParts.join(" · ") || "review in browser";
 			out.push(detailLine(theme, curatorUrl, "accent", notice, buildWebLink(curatorUrl)));
 		} else if (hintParts.length > 0) {
 			out.push(detailLine(theme, hintParts.join(" · "), "warning"));
@@ -1775,7 +1733,7 @@ function buildToolLines(
 	} else if (context.isPartial && webAccess && details?.currentQuery) {
 		out.push(detailLine(theme, `"${oneLine(details.currentQuery)}"`, "toolOutput"));
 	} else if (context.isPartial && shell && preview) {
-		out.push(detailLine(theme, preview, "toolOutput", truncated ? (zh ? "截断" : "truncated") : ""));
+		out.push(detailLine(theme, preview, "toolOutput", truncated ? "truncated" : ""));
 	}
 
 	return out;
@@ -1846,8 +1804,7 @@ function buildSplitDiffHeader(
 	if (counts?.added) statParts.push(theme.fg("toolDiffAdded", `+${counts.added}`));
 	if (counts?.removed) statParts.push(theme.fg("toolDiffRemoved", `−${counts.removed}`));
 	if (Array.isArray(args?.edits) && args.edits.length > 1) {
-		const zh = isChineseUi();
-		statParts.push(theme.fg("dim", zh ? `${args.edits.length} 处` : plural(args.edits.length, "edit")));
+		statParts.push(theme.fg("dim", plural(args.edits.length, "edit")));
 	}
 	const stats = statParts.length > 0 ? `  ${statParts.join(" ")}` : "";
 	const prefix = `${theme.fg("syntaxFunction", theme.bold(displayToolName("edit")))} `;
@@ -1922,7 +1879,6 @@ export default function (pi: ExtensionAPI): void {
 					stopAnimation(row);
 				}
 
-				const zh = isChineseUi();
 				const pendingColor: ThemeColor = context.isError ? "error" : activeColor;
 				const streamingWrite = !context.isError && !context.executionStarted && !context.argsComplete && name === "write" && typeof row.args?.content === "string" && row.args.content.length > 0;
 				const streamingCode = !context.isError && !context.executionStarted && !context.argsComplete && codemode && typeof row.args?.code === "string" && row.args.code.length > 0;
@@ -1930,19 +1886,19 @@ export default function (pi: ExtensionAPI): void {
 				const metrics: MetricSegment[] = [];
 				if (streamingWrite) {
 					const n = countTextLines(row.args!.content as string);
-					metrics.push({ text: zh ? "生成中" : "generating", color: pendingColor, priority: 1 });
-					metrics.push({ text: zh ? `${n} 行` : plural(n, "line"), color: "syntaxVariable", priority: 1 });
+					metrics.push({ text: "generating", color: pendingColor, priority: 1 });
+					metrics.push({ text: plural(n, "line"), color: "syntaxVariable", priority: 1 });
 				} else if (streamingCode) {
 					const n = countTextLines(row.args!.code as string);
-					metrics.push({ text: zh ? "生成中" : "generating", color: pendingColor, priority: 1 });
-					metrics.push({ text: zh ? `${n} 行` : plural(n, "line"), color: "syntaxVariable", priority: 1 });
+					metrics.push({ text: "generating", color: pendingColor, priority: 1 });
+					metrics.push({ text: plural(n, "line"), color: "syntaxVariable", priority: 1 });
 				} else if (streamingEdit) {
 					const n = (row.args!.edits as unknown[]).length;
-					metrics.push({ text: zh ? "生成中" : "generating", color: pendingColor, priority: 1 });
-					metrics.push({ text: zh ? `${n} 处` : plural(n, "edit"), color: "syntaxVariable", priority: 1 });
+					metrics.push({ text: "generating", color: pendingColor, priority: 1 });
+					metrics.push({ text: plural(n, "edit"), color: "syntaxVariable", priority: 1 });
 				} else {
 					metrics.push({
-						text: context.executionStarted ? (zh ? "运行中" : "running") : (zh ? "等待结果" : "waiting"),
+						text: context.executionStarted ? "running" : "waiting",
 						color: pendingColor,
 						priority: 1,
 					});

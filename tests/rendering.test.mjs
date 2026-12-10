@@ -15,11 +15,7 @@ const { createChatViewport } = await importPi("modes/interactive/chat-viewport.j
 const { session } = await createSession(api, paths, { codemode: true });
 api.initTheme("dark");
 tui.setKeybindings(new KeybindingsManager());
-const prevLangEnv = process.env.PI_TOOL_UI_LANG;
-delete process.env.PI_TOOL_UI_LANG;
 after(async () => {
-	if (prevLangEnv === undefined) delete process.env.PI_TOOL_UI_LANG;
-	else process.env.PI_TOOL_UI_LANG = prevLangEnv;
 	session.dispose();
 	await rm(paths.cwd, { recursive: true, force: true });
 });
@@ -1186,7 +1182,7 @@ test("split-diff preserves right-side line numbers, similarity alignment, lossle
 	}
 });
 
-test("accurately summarizes shell errors, grep context matches, read whitespace/pagination, web failures, bilingual EN/ZH UI, and shell # fragments", async () => {
+test("accurately summarizes shell errors, grep context matches, read whitespace/pagination, web failures, and shell # fragments", async () => {
 	// 1. Shell error extracts real assertion failure and avoids repeating exit status (English default)
 	const testFail = toolRow("bash", { command: "npm test" });
 	testFail.updateResult(result("Error: Expected 2, received 3\nSee the test log for details\nCommand exited with code 1", { isError: true, durationMs: 25 }));
@@ -1260,38 +1256,6 @@ test("accurately summarizes shell errors, grep context matches, read whitespace/
 	const urlHashRaw = urlHashRow.render(100)[1];
 	assert.ok(urlHashRaw.includes(theme.fg("toolOutput", "https://example.com#section")), "mid-word # must stay part of token");
 	assert.ok(urlHashRaw.includes(theme.fg("dim", "# note")), "token-leading # must still highlight as comment");
-
-	// 6. PI_TOOL_UI_LANG=zh switches to 8-col Chinese action labels & Chinese summaries; PI_TOOL_UI_LABELS=raw keeps English tool aliases
-	const prevLang = process.env.PI_TOOL_UI_LANG;
-	const prevLabels = process.env.PI_TOOL_UI_LABELS;
-	process.env.PI_TOOL_UI_LANG = "zh";
-	delete process.env.PI_TOOL_UI_LABELS;
-	try {
-		const zhFind = toolRow("find", { pattern: "*.ts", path: "." });
-		zhFind.updateResult(result("a.ts\nb.ts"));
-		assert.deepEqual(plain(zhFind.render(90)), ['● 搜索文件  "*.ts"  · 找到 2 个文件']);
-
-		const zhRead = toolRow("read", { path: "LICENSE", offset: 1, limit: 1 });
-		zhRead.updateResult(result("MIT\n\n[20 more lines in file. Use offset=2 to continue.]"));
-		assert.deepEqual(plain(zhRead.render(90)), ["● 读取文件  LICENSE:1-1  · 1 行 · 可续读"]);
-
-		const zhFail = toolRow("bash", { command: "npm test" });
-		zhFail.updateResult(result("Error: Expected 2, received 3\nSee the test log for details\nCommand exited with code 1", { isError: true, durationMs: 25 }));
-		assert.deepEqual(plain(zhFail.render(90)), [
-			"● 运行命令  npm test  · 退出 1 · 25ms",
-			"└─ Error: Expected 2, received 3",
-		]);
-
-		process.env.PI_TOOL_UI_LABELS = "raw";
-		const zhRawBash = toolRow("bash", { command: "echo hi" });
-		zhRawBash.updateResult(result("hi"));
-		assert.deepEqual(plain(zhRawBash.render(90)), ["● bash      echo hi  · 1 行"]);
-	} finally {
-		if (prevLang === undefined) delete process.env.PI_TOOL_UI_LANG;
-		else process.env.PI_TOOL_UI_LANG = prevLang;
-		if (prevLabels === undefined) delete process.env.PI_TOOL_UI_LABELS;
-		else process.env.PI_TOOL_UI_LABELS = prevLabels;
-	}
 });
 
 test("regression: split-diff handles -- / ++ lines in unified patches and closes wrapped inverse SGR", async (t) => {
@@ -1546,7 +1510,7 @@ test("regression: consistent path normalization, space-preserving links, POSIX s
 	assert.ok(slashRaw.includes(theme.fg("text", "*")), "trailing-slash paths should keep final segment highlighted in text color");
 });
 
-test("regression: codemode mid-run expand timer, generic fallback image/ANSI handling, and split-diff mouse/zh header", async (t) => {
+test("regression: codemode mid-run expand timer, generic fallback image/ANSI handling, and split-diff mouse handling", async (t) => {
 	// 1. Expanding codemode mid-run preserves true elapsed time; settling without durationMs freezes completion time
 	const realNow = Date.now;
 	let fakeNow = 2_000_000;
@@ -1619,22 +1583,4 @@ test("regression: codemode mid-run expand timer, generic fallback image/ANSI han
 	assert.equal(fallbackMouseCalls, 0, "wide split diff must not dispatch mouse events to hidden fallback");
 	assert.equal(splitComp.handleMouse({ type: "click", button: "left", x: 5, y: 1, screenX: 5, screenY: 1, width: 80, height: 4 })?.handled, true);
 	assert.equal(fallbackMouseCalls, 1, "narrow fallback must still forward mouse events");
-
-	// 4. PI_TOOL_UI_LANG=zh uses localized label in wide split-diff header without mixing English/Chinese
-	const prevLang = process.env.PI_TOOL_UI_LANG;
-	const prevLabels = process.env.PI_TOOL_UI_LABELS;
-	process.env.PI_TOOL_UI_LANG = "zh";
-	delete process.env.PI_TOOL_UI_LABELS;
-	try {
-		const zhEdit = toolRow("edit", { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] });
-		zhEdit.updateResult(result("ok", { details: { diff: "-1 a\n+1 b\n-5 c\n+5 d", firstChangedLine: 1 } }));
-		zhEdit.setExpanded(true);
-		const zhHeader = plain(zhEdit.render(110))[0];
-		assert.match(zhHeader, /^修改文件 src\/app\.ts:1\s+\+2 −2 2 处$/);
-	} finally {
-		if (prevLang === undefined) delete process.env.PI_TOOL_UI_LANG;
-		else process.env.PI_TOOL_UI_LANG = prevLang;
-		if (prevLabels === undefined) delete process.env.PI_TOOL_UI_LABELS;
-		else process.env.PI_TOOL_UI_LABELS = prevLabels;
-	}
 });
