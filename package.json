@@ -19,6 +19,7 @@
     "split-diff.ts",
     "assets",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE"
   ],
   "repository": {
