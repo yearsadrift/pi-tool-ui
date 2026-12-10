@@ -15,7 +15,9 @@ import {
 	Box,
 	type Component,
 	getCapabilities,
+	getImageDimensions,
 	hyperlink,
+	imageFallback,
 	type MouseEvent,
 	type MouseEventResult,
 	replaceControlCharacters,
@@ -222,6 +224,7 @@ class SplitDiffExpandedComponent implements Component {
 	}
 
 	handleMouse(event: MouseEvent): MouseEventResult | undefined {
+		if (event.width >= splitDiffMinWidth) return undefined;
 		if (this.fallbackBox) return this.fallbackBox.handleMouse?.(event);
 		return this.fallbackResult.handleMouse?.(event) ?? this.fallbackCall?.handleMouse?.(event);
 	}
@@ -360,8 +363,22 @@ function isInvalidStringArg(value: unknown): boolean {
 	return value !== undefined && value !== null && typeof value !== "string";
 }
 
+function safeHomedir(): string {
+	try { return homedir(); } catch { return ""; }
+}
+
 function isLinkablePath(raw: string): boolean {
 	return Boolean(raw) && !/[*?[\]{}]/.test(raw);
+}
+
+function isFffLinkablePath(raw: string): boolean {
+	return Boolean(raw.trim()) && isLinkablePath(raw) && !/(?:^|\s)!/.test(raw);
+}
+
+function isBuiltinSearchLinkablePath(raw: string, target: string | undefined): boolean {
+	if (!raw || /[*?{}]/.test(raw)) return false;
+	if (/[\[\]]/.test(raw)) return Boolean(target && existsSync(target));
+	return true;
 }
 
 // Pi's built-in tools normalize path arguments via core/tools/path-utils (private to Pi).
@@ -372,9 +389,14 @@ function resolveToolTarget(raw: string, cwd: string): string | undefined {
 		path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
 			(_, drive: string, tail = "") => `${drive.toUpperCase()}:\\${tail.replaceAll("/", "\\")}`);
 	}
-	if (path === "~") path = homedir();
-	else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
-		path = join(homedir(), path.slice(2));
+	if (path === "~") {
+		const home = safeHomedir();
+		if (!home) return undefined;
+		path = home;
+	} else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+		const home = safeHomedir();
+		if (!home) return undefined;
+		path = join(home, path.slice(2));
 	} else if (path.startsWith("file://")) {
 		try { path = fileURLToPath(path); } catch { return undefined; }
 	}
@@ -399,12 +421,6 @@ function pathToFileLink(absolutePath: string | undefined): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-function buildFileLink(rawPath: string, cwd: string, literal = false): string | undefined {
-	if (!getCapabilities().hyperlinks || !rawPath) return undefined;
-	if (!literal && !isLinkablePath(rawPath)) return undefined;
-	return pathToFileLink(resolveToolTarget(rawPath, cwd));
 }
 
 function shortenUrl(raw: string): string {
@@ -649,7 +665,9 @@ function renderGenericSubject(args: Record<string, unknown> | undefined, cwd: st
 		if (key === "url" || /^https?:\/\//i.test(cleaned)) {
 			rendered = styleUrl(shortenUrl(cleaned), budget, theme, buildWebLink(cleaned));
 		} else if (key === "path" || key === "file_path") {
-			rendered = stylePath(shortenPath(cleaned, cwd), "", budget, theme, buildFileLink(cleaned, cwd));
+			const target = isLinkablePath(value) ? resolveToolTarget(value, cwd) : undefined;
+			const display = target ? shortenPath(target, cwd) : shortenPath(cleaned, cwd);
+			rendered = stylePath(display, "", budget, theme, pathToFileLink(target));
 		} else if (key === "query" || key === "pattern" || key === "title" || key === "prompt") {
 			rendered = theme.fg("syntaxVariable", truncateToWidth(`"${cleaned}"`, budget, "…"));
 		} else {
@@ -689,15 +707,21 @@ function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[numbe
 					? `${cmdInfo.text} (+${zh ? `${cmdInfo.extraLines} 行` : plural(cmdInfo.extraLines, "line")})`
 					: cmdInfo.text)
 				: "";
-			const filePath = oneLine(parsed.file_path ?? parsed.path);
+			const rawFilePath = typeof parsed.file_path === "string"
+				? parsed.file_path
+				: typeof parsed.path === "string"
+					? parsed.path
+					: "";
+			const fileTarget = rawFilePath && isLinkablePath(rawFilePath) ? resolveToolTarget(rawFilePath, cwd) : undefined;
+			const filePath = fileTarget ? shortenPath(fileTarget, cwd) : shortenPath(oneLine(rawFilePath), cwd);
 			const pattern = oneLine(parsed.pattern);
 			const query = oneLine(parsed.query) || extractStringList(undefined, parsed.queries)[0] || "";
 			const url = oneLine(parsed.url) || extractStringList(undefined, parsed.urls)[0] || "";
 			if (summary) target = summary;
 			else if (command) target = command;
-			else if (pattern && filePath && filePath !== ".") target = `"${pattern}"  ${shortenPath(filePath, cwd)}`;
+			else if (pattern && filePath && filePath !== ".") target = `"${pattern}"  ${filePath}`;
 			else if (pattern) target = `"${pattern}"`;
-			else if (filePath) target = shortenPath(filePath, cwd);
+			else if (filePath) target = filePath;
 			else if (query) target = `"${query}"`;
 			else if (url) target = shortenUrl(url);
 		}
@@ -719,44 +743,63 @@ function isWithinBase(rel: string): boolean {
 	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-const macPathRoots = new Map<string, string>();
+function canonicalizeExistingPrefix(absPath: string): string {
+	if (process.platform === "win32" && absPath.startsWith("\\\\")) return absPath;
+	let current = absPath;
+	const tail: string[] = [];
+	while (true) {
+		try {
+			const real = realpathSync(current);
+			return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) return absPath;
+			tail.push(basename(current));
+			current = parent;
+		}
+	}
+}
 
-function pathForComparison(path: string): string {
-	if (process.platform !== "darwin") return path;
-	// macOS exposes these system directories both at / and under /private.
-	// Resolve only the shared prefix, once, so missing files still get a relative label.
-	const root = /^\/(?:etc|tmp|var)(?=\/|$)/.exec(path)?.[0];
-	if (!root) return path;
-	const cached = macPathRoots.get(root);
-	if (cached !== undefined) return cached + path.slice(root.length);
-	let canonical = root;
-	try { canonical = realpathSync(root); } catch { /* Keep the lexical prefix if the alias is unavailable. */ }
-	macPathRoots.set(root, canonical);
-	return canonical + path.slice(root.length);
+function relativeIfWithin(base: string, target: string): string | undefined {
+	const rel = relative(base, target);
+	if (rel === "") return "";
+	return isWithinBase(rel) ? normalizeSlashes(rel) : undefined;
 }
 
 function shortenPath(raw: string, cwd: string): string {
 	const cleaned = oneLine(raw);
 	if (!cleaned) return "";
 	if (!isAbsolute(cleaned)) {
-		const rel = normalizeSlashes(cleaned).replace(/^\.\//, "");
+		const rel = normalizeSlashes(cleaned).replace(/^(?:\.\/)+/, "");
 		return rel || ".";
 	}
-	const resolved = pathForComparison(resolve(cleaned));
-	const relCwd = relative(pathForComparison(cwd), resolved);
-	if (relCwd === "") return ".";
-	if (isWithinBase(relCwd)) {
-		return normalizeSlashes(relCwd);
+	const resolved = resolve(cleaned);
+	const resolvedCwd = resolve(cwd);
+	const lexicalCwd = relativeIfWithin(resolvedCwd, resolved);
+	if (lexicalCwd !== undefined) return lexicalCwd || ".";
+
+	const home = safeHomedir();
+	const resolvedHome = home ? resolve(home) : "";
+
+	// Resolve symlinks (e.g. macOS /tmp -> /private/tmp, Linux symlinked cwd or $HOME)
+	// only when the lexical check missed, so symlinks inside cwd keep their lexical label.
+	const canonicalTarget = canonicalizeExistingPrefix(resolved);
+	const canonicalCwd = canonicalizeExistingPrefix(resolvedCwd);
+	if (canonicalTarget !== resolved || canonicalCwd !== resolvedCwd) {
+		const canonicalRelCwd = relativeIfWithin(canonicalCwd, canonicalTarget);
+		if (canonicalRelCwd !== undefined) return canonicalRelCwd || ".";
 	}
-	const home = homedir();
-	if (home) {
-		const relHome = relative(pathForComparison(home), resolved);
-		if (relHome === "") return "~";
-		if (isWithinBase(relHome)) {
-			return `~/${normalizeSlashes(relHome)}`;
+
+	if (resolvedHome) {
+		const lexicalHome = relativeIfWithin(resolvedHome, resolved);
+		if (lexicalHome !== undefined) return lexicalHome ? `~/${lexicalHome}` : "~";
+		const canonicalHome = canonicalizeExistingPrefix(resolvedHome);
+		if (canonicalTarget !== resolved || canonicalHome !== resolvedHome) {
+			const canonicalRelHome = relativeIfWithin(canonicalHome, canonicalTarget);
+			if (canonicalRelHome !== undefined) return canonicalRelHome ? `~/${canonicalRelHome}` : "~";
 		}
 	}
-	return normalizeSlashes(cleaned);
+	return normalizeSlashes(resolved);
 }
 
 function truncatePath(displayPath: string, maxWidth: number): string {
@@ -784,10 +827,12 @@ function stylePath(displayPath: string, range: string, maxWidth: number, theme: 
 	const keepRange = rangeWidth > 0 && maxWidth > rangeWidth + 4;
 	const pathBudget = keepRange ? maxWidth - rangeWidth : maxWidth;
 	const fitted = truncatePath(displayPath, pathBudget);
-	const slash = fitted.lastIndexOf("/");
+	const trailingSlash = fitted.length > 1 && fitted.endsWith("/");
+	const body = trailingSlash ? fitted.slice(0, -1) : fitted;
+	const slash = body.lastIndexOf("/");
 	const styledPath = slash >= 0
-		? theme.fg("dim", fitted.slice(0, slash + 1)) + theme.fg("text", fitted.slice(slash + 1))
-		: theme.fg("text", fitted);
+		? theme.fg("dim", body.slice(0, slash + 1)) + theme.fg("text", body.slice(slash + 1)) + (trailingSlash ? theme.fg("dim", "/") : "")
+		: theme.fg("text", body) + (trailingSlash ? theme.fg("dim", "/") : "");
 	const linkedPath = linkUrl ? hyperlink(styledPath, linkUrl) : styledPath;
 	return keepRange ? linkedPath + theme.fg("accent", range) : linkedPath;
 }
@@ -941,6 +986,7 @@ function renderSubject(
 	preferRawCommand = false,
 	editLine?: number,
 	genericFallback = false,
+	fffSearch = false,
 ): string {
 	if (maxWidth <= 0) return "";
 
@@ -1056,11 +1102,33 @@ function renderSubject(
 		return stylePath(label || "…", range, maxWidth, theme, fileLink);
 	}
 
+	const rawPathStr = typeof rawPathArg === "string" ? rawPathArg : "";
 	const rawPath = oneLine(rawPathArg);
-	const displayPath = shortenPath(rawPath, cwd);
-	const fileLink = buildFileLink(rawPath, cwd, !searchTools.has(name));
+	const isSearch = searchTools.has(name);
+	let target: string | undefined;
+	let displayPath: string;
+	let fileLink: string | undefined;
+	if (!isSearch) {
+		target = rawPathStr ? resolveToolTarget(rawPathStr, cwd) : undefined;
+		displayPath = target ? shortenPath(target, cwd) : shortenPath(rawPath, cwd);
+		fileLink = pathToFileLink(target);
+	} else if (fffSearch) {
+		if (isFffLinkablePath(rawPathStr)) {
+			target = resolveToolTarget(rawPathStr, cwd);
+			displayPath = target ? shortenPath(target, cwd) : shortenPath(rawPath, cwd);
+			fileLink = pathToFileLink(target);
+		} else {
+			displayPath = shortenPath(rawPath, cwd);
+		}
+	} else {
+		const candidate = rawPathStr && !/[*?{}]/.test(rawPathStr) ? resolveToolTarget(rawPathStr, cwd) : undefined;
+		const linkable = isBuiltinSearchLinkablePath(rawPathStr, candidate);
+		target = linkable ? candidate : undefined;
+		displayPath = candidate ? shortenPath(candidate, cwd) : shortenPath(rawPath, cwd);
+		fileLink = pathToFileLink(target);
+	}
 
-	if (searchTools.has(name)) {
+	if (isSearch) {
 		if (isInvalidStringArg(args?.pattern)) {
 			return theme.fg("error", truncateToWidth(invalidArgText, maxWidth, "…"));
 		}
@@ -1120,6 +1188,7 @@ function headerLine(
 		preferRawCommand?: boolean;
 		editLine?: number;
 		genericFallback?: boolean;
+		fffSearch?: boolean;
 	},
 ): Line {
 	const {
@@ -1133,6 +1202,7 @@ function headerLine(
 		preferRawCommand = false,
 		editLine,
 		genericFallback = false,
+		fffSearch = false,
 	} = options;
 	return (width) => {
 		const label = displayToolName(name);
@@ -1150,7 +1220,7 @@ function headerLine(
 		const showMetrics = renderedMetrics.width > 0;
 		const metricJoin = showMetrics ? theme.fg("dim", "  · ") + renderedMetrics.text : "";
 		const subjectBudget = showMetrics ? available - renderedMetrics.width - 4 : available;
-		const subject = renderSubject(name, args, cwd, subjectBudget, theme, codemodeLabel, preferRawCommand, editLine, genericFallback);
+		const subject = renderSubject(name, args, cwd, subjectBudget, theme, codemodeLabel, preferRawCommand, editLine, genericFallback, fffSearch);
 		if (!subject) {
 			const fallbackMetrics = fitMetrics(theme, metrics, available);
 			return fallbackMetrics.width > 0
@@ -1190,8 +1260,10 @@ function fullOutputDetail(
 	cwd: string,
 	zh = isChineseUi(),
 ): Line {
-	const url = pathToFileLink(resolve(cwd, path));
-	const notice = zh ? `截断 · 全文 ${shortenPath(path, cwd)}` : `truncated · full ${shortenPath(path, cwd)}`;
+	const target = resolveToolTarget(path, cwd);
+	const url = pathToFileLink(target);
+	const display = target ? shortenPath(target, cwd) : shortenPath(path, cwd);
+	const notice = zh ? `截断 · 全文 ${display}` : `truncated · full ${display}`;
 	return detailLine(theme, preview, color, notice, url);
 }
 
@@ -1637,6 +1709,7 @@ function buildToolLines(
 			preferRawCommand: isError,
 			editLine,
 			genericFallback,
+			fffSearch,
 		}),
 	];
 
@@ -1708,24 +1781,44 @@ function buildToolLines(
 	return out;
 }
 
+function sanitizeMultiline(text: string): string {
+	return stripTerminalSequences(text)
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((line) => replaceControlCharacters(line.replace(/\t/g, "   ")))
+		.join("\n");
+}
+
 function fallbackCallComponent(name: string, args: unknown, theme: Theme): Component {
 	const header = theme.fg("toolTitle", theme.bold(name));
-	if (!args || typeof args !== "object") return new Text(header, 0, 0);
-	const entries = Object.entries(args as Record<string, unknown>);
+	if (args == null) return new Text(header, 0, 0);
+	const entries: [string, unknown][] = typeof args === "object" && !Array.isArray(args)
+		? Object.entries(args as Record<string, unknown>)
+		: [["args", args]];
 	if (entries.length === 0) return new Text(header, 0, 0);
 	const lines = entries.map(([key, value]) => {
-		const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
-		return `  ${key}: ${text.replace(/\t/g, "   ").replace(/\r/g, "").split("\n").join("\n    ")}`;
+		const raw = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
+		const text = sanitizeMultiline(raw).split("\n").join("\n    ");
+		return `  ${oneLine(key) || key}: ${text}`;
 	});
 	return new Text(`${header}\n${theme.fg("muted", lines.join("\n"))}`, 0, 0);
 }
 
-function fallbackResultComponent(result: AgentToolResult<unknown>, theme: Theme, isError = false): Component {
-	const output = result.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+function fallbackResultComponent(result: AgentToolResult<unknown>, theme: Theme, isError = false, showImages = true): Component {
+	const textParts = result.content.flatMap((block) => block.type === "text" ? [block.text] : []);
+	const imageBlocks = result.content.filter((block) => block.type === "image");
+	let output = textParts.join("\n");
+	if (imageBlocks.length > 0 && (!getCapabilities().images || !showImages)) {
+		const indicators = imageBlocks.map((img) => {
+			const mimeType = img.mimeType ?? "image/unknown";
+			const dims = img.data && img.mimeType ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
+			return imageFallback(mimeType, dims);
+		}).join("\n");
+		output = output ? `${output}\n${indicators}` : indicators;
+	}
 	if (!output) return new Text("", 0, 0);
 	const color: ThemeColor = isError ? "error" : "toolOutput";
-	const cleaned = stripTerminalSequences(output).replace(/\r\n?/g, "\n");
-	const styled = cleaned.split("\n").map((line) => theme.fg(color, replaceControlCharacters(line.replace(/\t/g, "   ")))).join("\n");
+	const styled = sanitizeMultiline(output).split("\n").map((line) => theme.fg(color, line)).join("\n");
 	return new Text(styled, 0, 0);
 }
 
@@ -1741,9 +1834,10 @@ function buildSplitDiffHeader(
 	theme: Theme,
 	innerWidth: number,
 ): string {
-	const rawPath = oneLine(args?.file_path ?? args?.path);
-	const displayPath = shortenPath(rawPath, cwd) || "…";
-	const fileLink = buildFileLink(rawPath, cwd, true);
+	const rawPathArg = args?.file_path ?? args?.path;
+	const target = typeof rawPathArg === "string" ? resolveToolTarget(rawPathArg, cwd) : undefined;
+	const displayPath = (target ? shortenPath(target, cwd) : shortenPath(oneLine(rawPathArg), cwd)) || "…";
+	const fileLink = pathToFileLink(target);
 	const range = typeof details?.firstChangedLine === "number" && details.firstChangedLine > 0
 		? `:${Math.floor(details.firstChangedLine)}`
 		: "";
@@ -1756,7 +1850,7 @@ function buildSplitDiffHeader(
 		statParts.push(theme.fg("dim", zh ? `${args.edits.length} 处` : plural(args.edits.length, "edit")));
 	}
 	const stats = statParts.length > 0 ? `  ${statParts.join(" ")}` : "";
-	const prefix = `${theme.fg("syntaxFunction", theme.bold("edit"))} `;
+	const prefix = `${theme.fg("syntaxFunction", theme.bold(displayToolName("edit")))} `;
 	const pathBudget = Math.max(12, innerWidth - visibleWidth(prefix) - visibleWidth(stats));
 	const styledPath = stylePath(displayPath, range, pathBudget, theme, fileLink);
 	return `${prefix}${styledPath}${stats}`;
@@ -1776,7 +1870,7 @@ export default function (pi: ExtensionAPI): void {
 
 		const renderCall = base.renderCall ?? ((args: unknown, theme: Theme) => fallbackCallComponent(name, args, theme));
 		const renderResult = base.renderResult ?? ((result: AgentToolResult<unknown>, _opts: unknown, theme: Theme, ctx?: RenderContext) =>
-			fallbackResultComponent(result, theme, Boolean(result.isError || ctx?.isError)));
+			fallbackResultComponent(result, theme, Boolean(result.isError || ctx?.isError), ctx?.showImages ?? true));
 		const nativeSelf = base.renderShell === "self";
 		const shell = name === "bash" || name === "powershell";
 		const edit = name === "edit";
@@ -1789,6 +1883,15 @@ export default function (pi: ExtensionAPI): void {
 			renderCall(args, theme, context) {
 				const row = getRow(context);
 				row.args = args as Record<string, unknown> | undefined;
+
+				// Keep Pi's native codemode timer in sync without highlighting the script while collapsed.
+				if (codemode && context.executionStarted && !context.expanded) {
+					const timerState = context.state as { startedAt?: number; endedAt?: number };
+					if (timerState.startedAt === undefined) {
+						timerState.startedAt = Date.now();
+						timerState.endedAt = undefined;
+					}
+				}
 
 				// Edit's result renderer updates its call's diff component. Shell tools
 				// record the start here. Codemode highlights the script on demand.
@@ -1856,6 +1959,7 @@ export default function (pi: ExtensionAPI): void {
 					statusColor: pendingColor,
 					metrics,
 					genericFallback,
+					fffSearch,
 				});
 				row.callSlot = new ToggleSlot(
 					new CompactLines([pendingLine], context.outputPad, animating ? () => scheduleAnimation(row) : undefined),
@@ -1869,6 +1973,10 @@ export default function (pi: ExtensionAPI): void {
 
 				// A native timer may stay active after a tool was expanded during execution.
 				// Pass it the final result even if the row has been collapsed in the meantime.
+				if (nativeTimer && (!options.isPartial || isError)) {
+					const timerState = context.state as { startedAt?: number; endedAt?: number };
+					if (timerState.startedAt !== undefined) timerState.endedAt ??= Date.now();
+				}
 				if (options.expanded || (edit && (!row.ticking || !row.nativeResult)) || (row.nativeTimerPending && !options.isPartial)) {
 					if (options.expanded && (!nativeSelf || edit) && (!row.nativeCall || !row.nativeCallExpanded)) {
 						const callArgs = row.args ?? (context.args as Record<string, unknown> | undefined);

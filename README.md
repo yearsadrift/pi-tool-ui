@@ -3,10 +3,6 @@
 > **Clean, transparent, high-signal tool renderer extension for Pi (`@earendil-works/pi-coding-agent`)**
 
 <p align="center">
-  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
   <img src="./assets/preview.svg" alt="pi-tool-ui 0.5.0 preview" width="840">
 </p>
 
@@ -87,23 +83,7 @@ Set `export PI_TOOL_UI_LANG=zh` in Bash/Zsh or `$env:PI_TOOL_UI_LANG = 'zh'` in 
 
 ## Installation
 
-Install [Pi 1.6.1 or newer](https://github.com/earendil-works/pi#getting-started) and Git first. Run the commands in your system shell, not inside Pi.
-
-### Windows (PowerShell)
-
-Open PowerShell in Windows Terminal. Install [Git for Windows](https://gitforwindows.org/) if `git --version` is not available, then reopen the terminal so it sees Git on `PATH`.
-
-```powershell
-pi --version
-pi install 'git:github.com/yearsadrift/pi-tool-ui'
-pi list
-```
-
-If the PowerShell execution policy blocks `pi.ps1`, use `pi.cmd` in place of `pi`. If you run Pi **inside WSL**, use the Linux instructions in the WSL terminal instead.
-
-### macOS (Zsh)
-
-In Terminal or iTerm2, check `git --version`. If macOS prompts for the Xcode Command Line Tools, install them and run the commands again.
+Install [Pi 1.6.1 or newer](https://github.com/earendil-works/pi#getting-started) and Git first. The same package works on Linux, macOS, and Windows—run the commands in your system shell (Bash, Zsh, or PowerShell), not inside Pi:
 
 ```sh
 pi --version
@@ -111,19 +91,9 @@ pi install git:github.com/yearsadrift/pi-tool-ui
 pi list
 ```
 
-### Linux (Bash or Zsh)
+After installation, start Pi or run `/reload` in an open session. `pi list` should show `git:github.com/yearsadrift/pi-tool-ui` under user packages. (On Windows PowerShell, quote `'git:github.com/yearsadrift/pi-tool-ui'` if needed, or use `pi.cmd` if execution policy blocks `pi.ps1`.)
 
-Make sure `git --version` works; if not, install `git` with your distribution's package manager.
-
-```sh
-pi --version
-pi install git:github.com/yearsadrift/pi-tool-ui
-pi list
-```
-
-After installation, start Pi or run `/reload` in the session you already have open. `pi list` should show `git:github.com/yearsadrift/pi-tool-ui` under user packages.
-
-For development on any of these systems, you can instead clone the repository with `git clone https://github.com/yearsadrift/pi-tool-ui.git` and run `pi install ./pi-tool-ui` from its parent directory. Pi loads the checkout in place; keep it at that path. Do not install both sources at the same time.
+For local development, clone the repository with `git clone https://github.com/yearsadrift/pi-tool-ui.git` and run `pi install ./pi-tool-ui` from its parent directory. Pi loads the checkout in place; keep it at that path and do not install both sources at the same time.
 
 - If you also have another UI extension that styles the same built-in tools (e.g. `pi-tidy`, `pi-claude-code-ui`), disable one in `pi config` to avoid stacked rendering.
 - To prevent `Ctrl+O` from also expanding Pi's startup help/resource header, set `"quietStartup": true` in Pi settings.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1436,4 +1436,205 @@ test("regression: find/grep footers, bash shellExit timeout, normalized tool lin
 		"● fetch     fail.example  · 0/1 pages",
 		"└─ https://fail.example: HTTP 502 Bad Gateway",
 	]);
+});
+
+test("regression: consistent path normalization, space-preserving links, POSIX symlink cwd shortening, and search link rules", async (t) => {
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+
+	// 1. Leading/trailing spaces in POSIX filenames keep exact OSC 8 link targets across edit/write/ls/grep/find and wide split-diff header
+	if (process.platform !== "win32") {
+		const leadSpace = " lead-space.txt";
+		const trailSpace = "trail-space.txt ";
+		await writeFile(join(paths.cwd, leadSpace), "a\n");
+		await writeFile(join(paths.cwd, trailSpace), "b\n");
+		for (const file of [leadSpace, trailSpace]) {
+			const expectedHref = pathToFileURL(join(paths.cwd, file)).href;
+			const editRow = toolRow("edit", { path: file, edits: [{ oldText: "a", newText: "b" }] });
+			editRow.updateResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }));
+			assert.ok(editRow.render(100).join("\n").includes(expectedHref), `edit collapsed link for ${JSON.stringify(file)}`);
+			editRow.setExpanded(true);
+			assert.ok(editRow.render(110).join("\n").includes(expectedHref), `edit wide split-diff link for ${JSON.stringify(file)}`);
+
+			const writeRow = toolRow("write", { path: file, content: "ok" });
+			writeRow.updateResult(result("ok"));
+			assert.ok(writeRow.render(100).join("\n").includes(expectedHref), `write link for ${JSON.stringify(file)}`);
+
+			const lsRow = toolRow("ls", { path: file });
+			lsRow.updateResult(result("a"));
+			assert.ok(lsRow.render(100).join("\n").includes(expectedHref), `ls link for ${JSON.stringify(file)}`);
+		}
+	}
+
+	// 2. Consistent display normalization (@, file://, ././, ~ inside cwd) across non-read tools and wide edit header
+	const fileUrlInCwd = pathToFileURL(join(paths.cwd, "sub", "app.ts")).href;
+	for (const [arg, expectedDisplay] of [
+		["@sub/app.ts", "sub/app.ts"],
+		[`@${join(paths.cwd, "sub", "app.ts")}`, "sub/app.ts"],
+		[fileUrlInCwd, "sub/app.ts"],
+		["././sub/app.ts", "sub/app.ts"],
+	]) {
+		const editRow = toolRow("edit", { path: arg, edits: [{ oldText: "a", newText: "b" }] });
+		editRow.updateResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }));
+		assert.match(plain(editRow.render(100))[0], new RegExp(`^● edit\\s+${expectedDisplay.replace(".", "\\.")}:1\\b`), `edit display for ${arg}`);
+		editRow.setExpanded(true);
+		assert.ok(plain(editRow.render(110))[0].includes(`edit ${expectedDisplay}:1`), `wide edit header for ${arg}`);
+
+		const writeRow = toolRow("write", { path: arg, content: "x" });
+		writeRow.updateResult(result("ok"));
+		assert.match(plain(writeRow.render(100))[0], new RegExp(`^● write\\s+${expectedDisplay.replace(".", "\\.")}\\b`), `write display for ${arg}`);
+	}
+
+	const homeSubCwd = join(homedir(), "pi-tool-ui-tilde-cwd");
+	const tildeInsideCwd = toolRow("edit", { path: "~/pi-tool-ui-tilde-cwd/src/index.ts" }, { cwd: homeSubCwd });
+	tildeInsideCwd.updateResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }));
+	assert.deepEqual(plain(tildeInsideCwd.render(100)), ["● edit      src/index.ts:1  · +1 · −1"]);
+
+	// 3. POSIX symlinked cwd and realpath targets shorten to relative paths without altering link targets
+	if (process.platform !== "win32") {
+		const realDir = join(paths.cwd, "sym-real");
+		const linkDir = join(paths.cwd, "sym-link");
+		await mkdir(join(realDir, "nested"), { recursive: true });
+		await writeFile(join(realDir, "nested", "mod.ts"), "export const x = 1;\n");
+		await symlink(realDir, linkDir);
+
+		for (const [cwd, filePath] of [
+			[linkDir, join(realDir, "nested", "mod.ts")],
+			[realDir, join(linkDir, "nested", "mod.ts")],
+			[linkDir, join(realDir, "nested", "not-yet-created.ts")],
+		]) {
+			const row = toolRow("write", { path: filePath, content: "ok" }, { cwd });
+			row.updateResult(result("ok"));
+			const rendered = row.render(100);
+			const expectedRel = filePath.endsWith("mod.ts") ? "nested/mod.ts" : "nested/not-yet-created.ts";
+			assert.deepEqual(plain(rendered), [`● write     ${expectedRel}  · 1 line`]);
+			assert.ok(rendered.join("\n").includes(pathToFileURL(filePath).href), "must keep original link target");
+		}
+	}
+
+	// 4. Built-in grep links existing bracketed route paths, still skips globs; pi-fff skips negated constraints
+	const routeDir = join(paths.cwd, "app", "[id]");
+	await mkdir(routeDir, { recursive: true });
+	const routeFile = join(routeDir, "page.tsx");
+	await writeFile(routeFile, "export default function Page() {}\n");
+
+	const grepBracket = toolRow("grep", { path: "app/[id]/page.tsx", pattern: "Page" });
+	grepBracket.updateResult(result("page.tsx:1:export default function Page() {}"));
+	assert.ok(grepBracket.render(100).join("\n").includes(pathToFileURL(routeFile).href), "built-in grep should link existing bracketed path");
+
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [{ name: "ffgrep", sourceInfo: { source: "npm:@ff-labs/pi-fff@0.11.0" } }];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	const [fffRenderer] = loaded.extensions[0].toolRenderers;
+	const fffBase = { renderCall: () => new tui.Text("FFF", 0, 0), renderResult: (v) => new tui.Text(v.content[0].text, 0, 0) };
+	const fffNegated = toolRow("ffgrep", { pattern: "needle", path: "src/ !test/" }, { definition: fffRenderer("ffgrep", () => fffBase) });
+	fffNegated.updateResult(result("src/a.ts\n 1: needle", { details: { totalMatched: 1 } }));
+	const fffRendered = fffNegated.render(100);
+	assert.ok(!fffRendered.join("\n").includes("\x1b]8;;"), "FFF negated path constraints must not emit file:// links");
+	assert.deepEqual(plain(fffRendered), ['● ffgrep    "needle"  src/ !test/  · 1 match']);
+
+	// 5. Generic tool path with trailing slash keeps directory name highlighted in text color
+	const rt2 = createExtensionRuntime();
+	rt2.getAllTools = () => [{ name: "mcp__fs__stat", sourceInfo: { source: "mcp:fs" } }];
+	const loaded2 = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, rt2);
+	const [mcpRenderer] = loaded2.extensions[0].toolRenderers;
+	const slashRow = toolRow("mcp__fs__stat", { path: "src/*/" }, { definition: mcpRenderer("mcp__fs__stat", () => ({ name: "mcp__fs__stat" })) });
+	slashRow.updateResult(result("ok"));
+	const slashRaw = slashRow.render(100).join("\n");
+	assert.ok(slashRaw.includes(theme.fg("text", "*")), "trailing-slash paths should keep final segment highlighted in text color");
+});
+
+test("regression: codemode mid-run expand timer, generic fallback image/ANSI handling, and split-diff mouse/zh header", async (t) => {
+	// 1. Expanding codemode mid-run preserves true elapsed time; settling without durationMs freezes completion time
+	const realNow = Date.now;
+	let fakeNow = 2_000_000;
+	Date.now = () => fakeNow;
+	t.after(() => { Date.now = realNow; });
+	{
+		const args = { code: "return await tools.read({ path: 'a.txt' });" };
+		const dec = toolRow("codemode", args);
+		const nat = toolRow("codemode", args, { definition: native("codemode") });
+		dec.markExecutionStarted();
+		nat.markExecutionStarted();
+		dec.updateResult({ content: [], details: { calls: [{ name: "read", args: "{}", status: "running" }] } }, true);
+		nat.updateResult({ content: [], details: { calls: [{ name: "read", args: "{}", status: "running" }] } }, true);
+		dec.render(90);
+		nat.render(90);
+
+		fakeNow += 5000;
+		dec.setExpanded(true);
+		nat.setExpanded(true);
+		const decTimer = plain(dec.render(90)).find((l) => l.startsWith("Elapsed"));
+		const natTimer = plain(nat.render(90)).find((l) => l.startsWith("Elapsed"));
+		assert.equal(decTimer, natTimer);
+		assert.equal(decTimer, "Elapsed 5.0s");
+
+		// Collapse, settle at +2s (total 7s) without durationMs, then wait 10s before expanding
+		dec.setExpanded(false);
+		nat.setExpanded(false);
+		fakeNow += 2000;
+		const settled = { content: [{ type: "text", text: "ok" }], details: { calls: [] } };
+		dec.updateResult(settled, false);
+		nat.updateResult(settled, false);
+		fakeNow += 10_000;
+		dec.setExpanded(true);
+		nat.setExpanded(true);
+		assert.equal(plain(dec.render(90)).find((l) => l.startsWith("Took")), "Took 7.0s");
+	}
+
+	// 2. Generic fallback expanded view renders image placeholders when images are disabled and strips ANSI from args
+	const { createExtensionRuntime, loadExtensions } = await importPi("core/extensions/loader.js");
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [
+		{ name: "mcp__img__snap", sourceInfo: { source: "mcp:img" } },
+		{ name: "edit", sourceInfo: { path: "builtin:edit" } },
+	];
+	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
+	const [renderer] = loaded.extensions[0].toolRenderers;
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, images: null });
+	t.after(() => tui.setCapabilities(caps));
+
+	const mcpDef = renderer("mcp__img__snap", () => ({ name: "mcp__img__snap" }));
+	const mcpRow = toolRow("mcp__img__snap", { label: "\x1b[31mred\x1b[0m" }, { definition: mcpDef, showImages: false });
+	mcpRow.updateResult({ content: [{ type: "image", mimeType: "image/png", data: png }], details: undefined });
+	mcpRow.setExpanded(true);
+	const mcpExpanded = mcpRow.render(90);
+	assert.ok(!mcpExpanded.join("\n").includes("\x1b[31m"), "fallbackCallComponent must strip foreign ANSI from string args");
+	assert.ok(plain(mcpExpanded).some((line) => line.includes("[Image: [image/png] 8x8]")), "generic fallback expanded view must show image placeholder when images are disabled");
+
+	// 3. Wide edit SplitDiffExpandedComponent does not forward mouse events to hidden fallbackBox at width >= 100
+	let fallbackMouseCalls = 0;
+	const editBase = {
+		renderCall: () => ({ render: () => ["EDIT CALL"], invalidate() {}, handleMouse() { fallbackMouseCalls++; return { handled: true }; } }),
+		renderResult: () => ({ render: () => ["EDIT RESULT"], invalidate() {}, handleMouse() { fallbackMouseCalls++; return { handled: true }; } }),
+	};
+	const decoratedEdit = renderer("edit", () => editBase);
+	const ctx = { cwd: paths.cwd, state: {}, args: { path: "a.ts" }, isPartial: false, expanded: true, isError: false, outputPad: 1, invalidate() {} };
+	decoratedEdit.renderCall(ctx.args, theme, ctx);
+	const splitComp = decoratedEdit.renderResult(result("ok", { details: { diff: "-1 a\n+1 b", firstChangedLine: 1 } }), { expanded: true, isPartial: false }, theme, ctx);
+	assert.equal(splitComp.handleMouse({ type: "click", button: "left", x: 5, y: 2, screenX: 5, screenY: 2, width: 120, height: 6 }), undefined);
+	assert.equal(fallbackMouseCalls, 0, "wide split diff must not dispatch mouse events to hidden fallback");
+	assert.equal(splitComp.handleMouse({ type: "click", button: "left", x: 5, y: 1, screenX: 5, screenY: 1, width: 80, height: 4 })?.handled, true);
+	assert.equal(fallbackMouseCalls, 1, "narrow fallback must still forward mouse events");
+
+	// 4. PI_TOOL_UI_LANG=zh uses localized label in wide split-diff header without mixing English/Chinese
+	const prevLang = process.env.PI_TOOL_UI_LANG;
+	const prevLabels = process.env.PI_TOOL_UI_LABELS;
+	process.env.PI_TOOL_UI_LANG = "zh";
+	delete process.env.PI_TOOL_UI_LABELS;
+	try {
+		const zhEdit = toolRow("edit", { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] });
+		zhEdit.updateResult(result("ok", { details: { diff: "-1 a\n+1 b\n-5 c\n+5 d", firstChangedLine: 1 } }));
+		zhEdit.setExpanded(true);
+		const zhHeader = plain(zhEdit.render(110))[0];
+		assert.match(zhHeader, /^修改文件 src\/app\.ts:1\s+\+2 −2 2 处$/);
+	} finally {
+		if (prevLang === undefined) delete process.env.PI_TOOL_UI_LANG;
+		else process.env.PI_TOOL_UI_LANG = prevLang;
+		if (prevLabels === undefined) delete process.env.PI_TOOL_UI_LABELS;
+		else process.env.PI_TOOL_UI_LABELS = prevLabels;
+	}
 });
