@@ -5,7 +5,7 @@
 > **适用于 Pi（`@earendil-works/pi-coding-agent`）的简洁、透明、高信噪比工具渲染扩展**
 
 <p align="center">
-  <img src="./assets/preview.svg" alt="pi-tool-ui 0.5.0 预览" width="840">
+  <img src="./assets/preview.svg" alt="pi-tool-ui 0.6.0 预览" width="840">
 </p>
 
 `pi-tool-ui` 将 Pi 中折叠的工具调用转换为清晰、透明的单行摘要，展示状态圆点、带语法高亮的 Shell 命令、包含目标行号的文件路径、差异统计、真正的错误行、搜索匹配数量、分页提示、截断内容链接和耗时，不再使用厚重的背景色块。需要查看完整细节时，点击对应行或按 `Ctrl+O`：在宽终端（`>= 100` 列）中，`edit` 会显示对齐的并排 Split Diff；其他工具则会逐像素还原为 Pi 的原生视图、图片或脚本源码。

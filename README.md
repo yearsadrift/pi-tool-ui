@@ -5,7 +5,7 @@
 > **Clean, transparent, high-signal tool renderer extension for Pi (`@earendil-works/pi-coding-agent`)**
 
 <p align="center">
-  <img src="./assets/preview.svg" alt="pi-tool-ui 0.5.0 preview" width="840">
+  <img src="./assets/preview.svg" alt="pi-tool-ui 0.6.0 preview" width="840">
 </p>
 
 `pi-tool-ui` turns Pi's collapsed tool calls into crisp, transparent single-line summaries—surfacing status dots, syntax-highlighted shell commands, file paths with target line numbers, diff stats, real error lines, search match counts, pagination hints, truncation links, and durations without heavy background boxes. Whenever you want the full details, click a row or press `Ctrl+O`: wide terminals (`>= 100` cols) render an aligned side-by-side Split Diff for `edit`, while every other tool expands pixel-for-pixel to Pi's native view, images, or script source.
