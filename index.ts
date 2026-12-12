@@ -348,8 +348,15 @@ function isLinkablePath(raw: string): boolean {
 	return Boolean(raw) && !/[*?[\]{}]/.test(raw);
 }
 
-function isFffLinkablePath(raw: string): boolean {
-	return Boolean(raw.trim()) && isLinkablePath(raw) && !/(?:^|\s)!/.test(raw);
+// FFF trims constraints but treats @ and interior Unicode spaces literally.
+function resolveFffTarget(raw: string, cwd: string): string | undefined {
+	const path = raw.trim();
+	if (!isLinkablePath(path) || /(?:^|\s)!/.test(path)) return undefined;
+	if (path === "~" || path.startsWith("~/")) {
+		const home = safeHomedir();
+		return home ? join(home, path.slice(2)) : undefined;
+	}
+	return resolve(cwd, path);
 }
 
 function isBuiltinSearchLinkablePath(raw: string, target: string | undefined): boolean {
@@ -683,8 +690,9 @@ function formatNestedCallPreview(call: NonNullable<ResultDetails["calls"]>[numbe
 				: typeof parsed.path === "string"
 					? parsed.path
 					: "";
-			const fileTarget = rawFilePath && isLinkablePath(rawFilePath) ? resolveToolTarget(rawFilePath, cwd) : undefined;
-			const filePath = fileTarget ? shortenPath(fileTarget, cwd) : shortenPath(oneLine(rawFilePath), cwd);
+			const fff = name === "ffgrep" || name === "fffind";
+			const fileTarget = !fff && isLinkablePath(rawFilePath) ? resolveToolTarget(rawFilePath, cwd) : undefined;
+			const filePath = shortenPath(fileTarget ?? rawFilePath, cwd);
 			const pattern = oneLine(parsed.pattern);
 			const query = oneLine(parsed.query) || extractStringList(undefined, parsed.queries)[0] || "";
 			const url = oneLine(parsed.url) || extractStringList(undefined, parsed.urls)[0] || "";
@@ -734,7 +742,8 @@ function canonicalizeExistingPrefix(absPath: string): string {
 function relativeIfWithin(base: string, target: string): string | undefined {
 	const rel = relative(base, target);
 	if (rel === "") return "";
-	return isWithinBase(rel) ? normalizeSlashes(rel) : undefined;
+	// realpathSync can introduce controls that were absent from the input alias.
+	return isWithinBase(rel) ? replaceControlCharacters(stripTerminalSequences(normalizeSlashes(rel))) : undefined;
 }
 
 function shortenPath(raw: string, cwd: string): string {
@@ -1081,13 +1090,9 @@ function renderSubject(
 		displayPath = target ? shortenPath(target, cwd) : shortenPath(rawPath, cwd);
 		fileLink = pathToFileLink(target);
 	} else if (fffSearch) {
-		if (isFffLinkablePath(rawPathStr)) {
-			target = resolveToolTarget(rawPathStr, cwd);
-			displayPath = target ? shortenPath(target, cwd) : shortenPath(rawPath, cwd);
-			fileLink = pathToFileLink(target);
-		} else {
-			displayPath = shortenPath(rawPath, cwd);
-		}
+		// Keep the constraint (including its trailing slash) separate from the link.
+		displayPath = shortenPath(rawPath, cwd);
+		fileLink = pathToFileLink(resolveFffTarget(rawPathStr, cwd));
 	} else {
 		const candidate = rawPathStr && !/[*?{}]/.test(rawPathStr) ? resolveToolTarget(rawPathStr, cwd) : undefined;
 		const linkable = isBuiltinSearchLinkablePath(rawPathStr, candidate);
@@ -1227,9 +1232,10 @@ function fullOutputDetail(
 	path: string,
 	cwd: string,
 ): Line {
-	const target = resolveToolTarget(path, cwd);
+	// Pi already created this file; its name is not a tool argument.
+	const target = resolve(cwd, path);
 	const url = pathToFileLink(target);
-	const display = target ? shortenPath(target, cwd) : shortenPath(path, cwd);
+	const display = shortenPath(target, cwd);
 	const notice = `truncated · full ${display}`;
 	return detailLine(theme, preview, color, notice, url);
 }

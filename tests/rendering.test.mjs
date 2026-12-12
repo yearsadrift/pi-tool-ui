@@ -105,6 +105,22 @@ test("native read links an @ reference to the file it opened", async (t) => {
 	assert.ok(directory.render(100).join("\n").includes(pathToFileURL(paths.cwd).href));
 });
 
+test("read keeps a symlink's canonical label on one line and links the original path", { skip: process.platform === "win32" }, async (t) => {
+	const caps = tui.getCapabilities();
+	tui.setCapabilities({ ...caps, hyperlinks: true });
+	t.after(() => tui.setCapabilities(caps));
+	const cwd = join(paths.cwd, "symlink-project");
+	await mkdir(cwd);
+	const target = join(cwd, "two\nlines.txt");
+	const alias = join(paths.cwd, "outside.txt");
+	await writeFile(target, "marker");
+	await symlink(target, alias);
+	const row = await executeRow("read", { path: alias }, { cwd });
+	const rendered = row.render(100);
+	assert.deepEqual(plain(rendered), ["● read      two lines.txt  · 1 line"]);
+	assert.ok(rendered.some((line) => line.includes(pathToFileURL(alias).href)));
+});
+
 test("macOS shows paths relative to cwd across the /tmp and /private/tmp aliases", { skip: process.platform !== "darwin" }, async (t) => {
 	const alias = await mkdtemp("/tmp/pi-tool-ui-");
 	t.after(() => rm(alias, { recursive: true, force: true }));
@@ -523,7 +539,7 @@ test("keeps a full-output link, truncation and shell failures across current and
 	const caps = tui.getCapabilities();
 	tui.setCapabilities({ ...caps, hyperlinks: true });
 	try {
-		const fullOutputPath = join(paths.cwd, "完整输出.log");
+		const fullOutputPath = join(paths.cwd, "完整\u00a0输出.log");
 		const row = toolRow("bash", { command: "fixture command" });
 		row.updateResult(result("line one\n\n最新输出", { details: { truncation: { truncated: true }, fullOutputPath } }), true);
 		const url = pathToFileURL(fullOutputPath).href;
@@ -614,6 +630,10 @@ test("codemode collapses clean runs to one breakdown line and surfaces nested or
 
 	row.updateResult({ content: [], details: { calls: [{ name: "read", args: '{"path":"src/app.ts"}', status: "running" }] } }, true);
 	assert.deepEqual(plain(row.render(80)), ["· codemode  read  · 1 call · running read", "└─ read  src/app.ts"]);
+
+	const searchArgs = JSON.stringify({ pattern: "needle", path: " @scope/pkg/ " });
+	row.updateResult({ content: [], details: { calls: [{ name: "ffgrep", args: searchArgs, status: "running" }] } }, true);
+	assert.equal(plain(row.render(80))[1], '└─ ffgrep  "needle"  @scope/pkg/');
 
 	row.updateResult(cleanOutcome);
 	assert.deepEqual(plain(row.render(80)), ["● codemode  read×2, ls, bash  · 4 calls · 140ms"]);
@@ -1493,6 +1513,20 @@ test("regression: consistent path normalization, space-preserving links, POSIX s
 	const loaded = await loadExtensions([join(packageDir, "index.ts")], paths.cwd, undefined, runtime);
 	const [fffRenderer] = loaded.extensions[0].toolRenderers;
 	const fffBase = { renderCall: () => new tui.Text("FFF", 0, 0), renderResult: (v) => new tui.Text(v.content[0].text, 0, 0) };
+	for (const [path, label, target] of [
+		[" src ", "src", "src"],
+		["src/", "src/", "src"],
+		["@scope/pkg/", "@scope/pkg/", "@scope/pkg"],
+		[" ./src/ ", "src/", "src"],
+		["a\u00a0b/", "a\u00a0b/", "a\u00a0b"],
+	]) {
+		const row = toolRow("ffgrep", { pattern: "needle", path }, { definition: fffRenderer("ffgrep", () => fffBase) });
+		row.updateResult(result("src/a.ts\n 1: needle", { details: { totalMatched: 1 } }));
+		const rendered = row.render(100);
+		assert.deepEqual(plain(rendered), [`● ffgrep    "needle"  ${label}  · 1 match`]);
+		const href = pathToFileURL(join(paths.cwd, target)).href;
+		assert.ok(rendered.some((line) => line.includes(href)), `FFF link for ${JSON.stringify(path)}`);
+	}
 	const fffNegated = toolRow("ffgrep", { pattern: "needle", path: "src/ !test/" }, { definition: fffRenderer("ffgrep", () => fffBase) });
 	fffNegated.updateResult(result("src/a.ts\n 1: needle", { details: { totalMatched: 1 } }));
 	const fffRendered = fffNegated.render(100);
